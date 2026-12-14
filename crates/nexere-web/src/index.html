@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0e13" />
+    <title>Nexere · 浏览器端</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css" />
+    <style>
+      :root {
+        --bg: #0b0e13;
+        --bg-elev: #141922;
+        --bg-hover: #1b222c;
+        --border: #263041;
+        --text: #e6edf3;
+        --dim: #8b98a9;
+        --mute: #5f6b7a;
+        --accent: #e2543c;
+        --ok: #3fbf8f;
+        --bad: #f85149;
+        --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", sans-serif;
+        overscroll-behavior: none;
+      }
+      .screen { position: fixed; inset: 0; display: flex; flex-direction: column; }
+      .hidden { display: none !important; }
+
+      /* ---------- 登录 ---------- */
+      #login { align-items: center; justify-content: center; padding: 24px; }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        background: var(--bg-elev);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 26px 22px;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+      .logo {
+        width: 34px; height: 34px; border-radius: 10px;
+        background: linear-gradient(145deg, #e2543c, #a63c2b);
+        display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff;
+      }
+      .brand h1 { font-size: 17px; margin: 0; letter-spacing: -0.01em; }
+      .brand small { display: block; color: var(--mute); font-size: 11px; font-weight: 400; }
+      .sub { color: var(--dim); font-size: 12.5px; margin: 10px 0 18px; }
+      label.f { display: block; margin-bottom: 12px; }
+      label.f span { display: block; font-size: 11.5px; color: var(--dim); margin-bottom: 5px; }
+      input.i {
+        width: 100%; padding: 11px 12px; border-radius: 10px;
+        border: 1px solid var(--border); background: #0e131b; color: var(--text);
+        font-size: 15px; outline: none;
+      }
+      input.i:focus { border-color: var(--accent); }
+      button.b {
+        width: 100%; padding: 12px; border: 0; border-radius: 10px;
+        background: var(--accent); color: #fff; font-size: 15px; font-weight: 600;
+        cursor: pointer; margin-top: 4px;
+      }
+      button.b:active { transform: translateY(1px); }
+      button.b:disabled { opacity: 0.55; }
+      .err { color: var(--bad); font-size: 12px; margin-top: 10px; min-height: 16px; }
+
+      /* ---------- 主机列表 ---------- */
+      header.bar {
+        flex: none; display: flex; align-items: center; gap: 10px;
+        padding: 14px 16px; padding-top: max(14px, env(safe-area-inset-top));
+        border-bottom: 1px solid var(--border); background: var(--bg-elev);
+      }
+      header.bar h2 { font-size: 15px; margin: 0; flex: 1; }
+      .iconb {
+        border: 1px solid var(--border); background: transparent; color: var(--dim);
+        border-radius: 9px; padding: 7px 10px; font-size: 12.5px; cursor: pointer;
+      }
+      .iconb:active { background: var(--bg-hover); }
+      .list { flex: 1; overflow: auto; padding: 10px 12px 24px; }
+      .group { color: var(--mute); font-size: 11px; margin: 14px 4px 6px; letter-spacing: 0.04em; }
+      .host {
+        display: flex; align-items: center; gap: 12px;
+        padding: 13px 14px; margin-bottom: 8px;
+        background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px;
+        cursor: pointer;
+      }
+      .host:active { background: var(--bg-hover); }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+      .host .n { font-size: 14px; font-weight: 550; }
+      .host .a { font-family: var(--mono); font-size: 11px; color: var(--mute); margin-top: 2px; }
+      .host .go { margin-left: auto; color: var(--mute); }
+
+      /* ---------- 终端 ---------- */
+      #term { background: #0d1117; }
+      #term header.bar { background: #0d1117; border-color: #1f2733; }
+      #xterm { flex: 1; min-height: 0; padding: 4px 2px 0 6px; }
+      #xterm .xterm { height: 100%; }
+      .status { font-size: 11px; color: var(--mute); font-family: var(--mono); }
+
+      /* ---------- 文件 ---------- */
+      .fpath {
+        flex: none; display: flex; gap: 8px; padding: 10px 12px;
+        border-bottom: 1px solid var(--border); background: var(--bg-elev);
+      }
+      .fpath input {
+        flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+        background: #0e131b; color: var(--text); font-family: var(--mono); font-size: 12px;
+      }
+      .row {
+        display: flex; align-items: center; gap: 10px; padding: 11px 14px;
+        border-bottom: 1px solid #1a212b; font-size: 13px;
+      }
+      .row:active { background: var(--bg-hover); }
+      .row .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .row .sz { color: var(--mute); font-size: 11px; font-family: var(--mono); }
+      .tag { font-size: 10px; color: var(--mute); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+    </style>
+  </head>
+  <body>
+    <!-- 登录 -->
+    <div id="login" class="screen">
+      <div class="card">
+        <div class="brand">
+          <div class="logo">K</div>
+          <div>
+            <h1>Nexere</h1>
+            <small>浏览器端 · 手机也能连</small>
+          </div>
+        </div>
+        <p class="sub">输入凭据库主密码解锁。密码只在这次请求里用到，不会存到浏览器。</p>
+        <label class="f">
+          <span>主密码</span>
+          <input class="i" id="pwd" type="password" autocomplete="current-password" placeholder="••••••••" />
+        </label>
+        <label class="f" id="tokenField" style="display: none">
+          <span>访问口令</span>
+          <input class="i" id="tok" type="password" placeholder="服务启动时设置的 --token" />
+        </label>
+        <button class="b" id="loginBtn">解锁</button>
+        <div class="err" id="loginErr"></div>
+      </div>
+    </div>
+
+    <!-- 主机列表 -->
+    <div id="list" class="screen hidden">
+      <header class="bar">
+        <h2>主机</h2>
+        <button class="iconb" id="refreshHosts">刷新</button>
+        <button class="iconb" id="logout">退出</button>
+      </header>
+      <div class="list" id="hostList"></div>
+    </div>
+
+    <!-- 终端 -->
+    <div id="term" class="screen hidden">
+      <header class="bar">
+        <button class="iconb" id="backFromTerm">‹ 返回</button>
+        <h2 id="termTitle" style="font-size: 13px">终端</h2>
+        <span class="status" id="termStatus"></span>
+        <button class="iconb" id="termFiles">文件</button>
+      </header>
+      <div id="xterm"></div>
+    </div>
+
+    <!-- 文件 -->
+    <div id="files" class="screen hidden">
+      <header class="bar">
+        <button class="iconb" id="backFromFiles">‹ 返回</button>
+        <h2 style="font-size: 13px">文件</h2>
+        <button class="iconb" id="pickUpload">上传</button>
+        <input type="file" id="uploadInput" style="display: none" />
+      </header>
+      <div class="fpath">
+        <input id="fpathInput" value="." />
+        <button class="iconb" id="goPath">去</button>
+      </div>
+      <div class="list" id="fileList" style="padding: 0"></div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
+    <script>
+      // ---------------------------------------------------------------- 状态
+      const S = {
+        token: sessionStorage.getItem("k.token") || "",
+        hosts: [],
+        host: null,
+        ws: null,
+        term: null,
+        fit: null,
+        path: ".",
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const show = (id) => {
+        for (const s of ["login", "list", "term", "files"]) {
+          $(s).classList.toggle("hidden", s !== id);
+        }
+      };
+
+      async function api(path, opts = {}) {
+        const res = await fetch(path, {
+          ...opts,
+          headers: {
+            ...(opts.headers || {}),
+            Authorization: `Bearer ${S.token}`,
+          },
+        });
+        if (res.status === 401) {
+          sessionStorage.removeItem("k.token");
+          show("login");
+          throw new Error("会话已失效，请重新登录");
+        }
+        return res;
+      }
+
+      // ---------------------------------------------------------------- 登录
+      $("loginBtn").onclick = async () => {
+        const password = $("pwd").value;
+        const token = $("tok").value || null;
+        $("loginErr").textContent = "";
+        $("loginBtn").disabled = true;
+        try {
+          const res = await fetch("/api/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password, token }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "登录失败");
+          S.token = data.token;
+          sessionStorage.setItem("k.token", data.token);
+          await loadHosts();
+          show("list");
+        } catch (e) {
+          // 401 且提示口令问题时，把口令那一栏露出来
+          if (String(e.message).includes("口令")) $("tokenField").style.display = "block";
+          $("loginErr").textContent = e.message;
+        } finally {
+          $("loginBtn").disabled = false;
+        }
+      };
+      $("pwd").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") $("loginBtn").click();
+      });
+
+      $("logout").onclick = () => {
+        sessionStorage.removeItem("k.token");
+        S.token = "";
+        show("login");
+      };
+
+      // ---------------------------------------------------------------- 主机
+      async function loadHosts() {
+        const res = await api("/api/hosts");
+        S.hosts = await res.json();
+        renderHosts();
+      }
+
+      function renderHosts() {
+        const box = $("hostList");
+        box.innerHTML = "";
+        const groups = new Map();
+        for (const h of S.hosts) {
+          const g = h.group || "未分组";
+          if (!groups.has(g)) groups.set(g, []);
+          groups.get(g).push(h);
+        }
+        if (S.hosts.length === 0) {
+          box.innerHTML = '<p class="sub" style="padding:16px">还没有主机。先在桌面端添加，或导入 ~/.ssh/config。</p>';
+          return;
+        }
+        for (const [g, list] of groups) {
+          const t = document.createElement("div");
+          t.className = "group";
+          t.textContent = g;
+          box.appendChild(t);
+          for (const h of list) {
+            const el = document.createElement("div");
+            el.className = "host";
+            el.innerHTML = `
+              <span class="dot"></span>
+              <div>
+                <div class="n"></div>
+                <div class="a"></div>
+              </div>
+              <span class="go">›</span>`;
+            el.querySelector(".n").textContent = h.name;
+            el.querySelector(".a").textContent = `${h.username}@${h.hostname}:${h.port}`;
+            el.onclick = () => openTerm(h);
+            box.appendChild(el);
+          }
+        }
+      }
+      $("refreshHosts").onclick = () => loadHosts().catch((e) => alert(e.message));
+
+      // ---------------------------------------------------------------- 终端
+      function openTerm(host) {
+        S.host = host;
+        $("termTitle").textContent = `${host.name} · ${host.username}@${host.hostname}`;
+        $("termStatus").textContent = "连接中…";
+        show("term");
+
+        if (!S.term) {
+          S.term = new Terminal({
+            fontFamily: '"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace',
+            fontSize: window.innerWidth < 600 ? 12 : 13.5,
+            lineHeight: 1.35,
+            cursorBlink: true,
+            cursorStyle: "bar",
+            scrollback: 10000,
+            theme: {
+              background: "#0d1117",
+              foreground: "#c9d1d9",
+              cursor: "#e2543c",
+              selectionBackground: "#2b4a6f",
+              black: "#161b22", red: "#ff7b72", green: "#7ee787", yellow: "#e3b341",
+              blue: "#79c0ff", magenta: "#d2a8ff", cyan: "#56d4dd", white: "#c9d1d9",
+              brightBlack: "#6e7681", brightRed: "#ffa198", brightGreen: "#a5f3b8",
+              brightYellow: "#f2cc60", brightBlue: "#a5d6ff", brightMagenta: "#e2c5ff",
+              brightCyan: "#9be9f2", brightWhite: "#f0f6fc",
+            },
+          });
+          S.fit = new FitAddon.FitAddon();
+          S.term.loadAddon(S.fit);
+          S.term.open($("xterm"));
+          S.term.onData((d) => {
+            if (S.ws?.readyState === 1) S.ws.send(JSON.stringify({ t: "i", d }));
+          });
+          window.addEventListener("resize", () => fitAndReport());
+          S.term.focus();
+        }
+        fitAndReport();
+        connectWs();
+      }
+
+      function fitAndReport() {
+        if (!S.fit || $("term").classList.contains("hidden")) return;
+        try {
+          S.fit.fit();
+        } catch {
+          return;
+        }
+        const { cols, rows } = S.term;
+        if (S.ws?.readyState === 1) S.ws.send(JSON.stringify({ t: "r", c: cols, r: rows }));
+      }
+
+      function connectWs() {
+        if (S.ws) {
+          try { S.ws.close(); } catch {}
+          S.ws = null;
+        }
+        const proto = location.protocol === "https:" ? "wss" : "ws";
+        const cols = S.term?.cols || 100;
+        const rows = S.term?.rows || 30;
+        const url = `${proto}://${location.host}/api/shell?host=${encodeURIComponent(
+          S.host.id
+        )}&token=${encodeURIComponent(S.token)}&cols=${cols}&rows=${rows}`;
+        const ws = new WebSocket(url);
+        ws.binaryType = "arraybuffer";
+        S.ws = ws;
+
+        ws.onopen = () => {
+          $("termStatus").textContent = "已连接";
+          S.term?.focus();
+          fitAndReport();
+        };
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === "string") S.term.write(ev.data);
+          else S.term.write(new Uint8Array(ev.data));
+        };
+        ws.onclose = () => {
+          $("termStatus").textContent = "已断开";
+        };
+        ws.onerror = () => {
+          $("termStatus").textContent = "连接出错";
+        };
+      }
+
+      $("backFromTerm").onclick = () => {
+        if (S.ws) { try { S.ws.close(); } catch {} S.ws = null; }
+        show("list");
+      };
+      $("termFiles").onclick = () => {
+        S.path = ".";
+        $("fpathInput").value = ".";
+        loadFiles();
+        show("files");
+      };
+      $("backFromFiles").onclick = () => show("term");
+
+      // ---------------------------------------------------------------- 文件
+      async function loadFiles() {
+        const q = `host=${encodeURIComponent(S.host.id)}&path=${encodeURIComponent(S.path)}`;
+        const res = await api(`/api/files?${q}`);
+        const list = await res.json();
+        const box = $("fileList");
+        box.innerHTML = "";
+        if (list.error) {
+          box.innerHTML = `<p class="sub" style="padding:16px">${list.error}</p>`;
+          return;
+        }
+        if (S.path !== "/" && S.path !== ".") {
+          const up = document.createElement("div");
+          up.className = "row";
+          up.innerHTML = '<span class="nm">..</span>';
+          up.onclick = () => {
+            S.path = S.path.replace(/\/[^/]+\/?$/, "") || "/";
+            $("fpathInput").value = S.path;
+            loadFiles();
+          };
+          box.appendChild(up);
+        }
+        for (const f of list) {
+          const el = document.createElement("div");
+          el.className = "row";
+          const size = f.is_dir ? "" : fmtSize(f.size);
+          el.innerHTML = `<span class="nm"></span><span class="sz">${size}</span>${
+            f.is_dir ? "" : '<span class="tag">下载</span>'
+          }`;
+          el.querySelector(".nm").textContent = f.name + (f.is_dir ? "/" : "");
+          el.onclick = () => {
+            if (f.is_dir) {
+              S.path = f.path;
+              $("fpathInput").value = f.path;
+              loadFiles();
+            } else {
+              const q2 = `host=${encodeURIComponent(S.host.id)}&path=${encodeURIComponent(f.path)}`;
+              // 下载走 fetch 才能带上 Authorization 头
+              api(`/api/download?${q2}`)
+                .then((r) => r.blob())
+                .then((b) => {
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(b);
+                  a.download = f.name;
+                  a.click();
+                  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                });
+            }
+          };
+          box.appendChild(el);
+        }
+        if (list.length === 0) {
+          box.innerHTML = '<p class="sub" style="padding:16px">空目录</p>';
+        }
+      }
+
+      function fmtSize(n) {
+        if (!n) return "0 B";
+        const u = ["B", "KB", "MB", "GB", "TB"];
+        let i = 0, v = n;
+        while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+        return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
+      }
+
+      $("goPath").onclick = () => {
+        S.path = $("fpathInput").value.trim() || ".";
+        loadFiles();
+      };
+      $("pickUpload").onclick = () => $("uploadInput").click();
+      $("uploadInput").onchange = async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        const target = (S.path.endsWith("/") ? S.path : S.path + "/") + f.name;
+        const q = `host=${encodeURIComponent(S.host.id)}&path=${encodeURIComponent(target)}`;
+        const res = await api(`/api/upload?${q}`, { method: "POST", body: f });
+        const data = await res.json();
+        alert(data.ok ? "上传完成" : data.error || "上传失败");
+        loadFiles();
+        e.target.value = "";
+      };
+
+      // ---------------------------------------------------------------- 启动
+      (async function boot() {
+        if (S.token) {
+          try {
+            await loadHosts();
+            show("list");
+            return;
+          } catch {
+            /* 落到登录页 */
+          }
+        }
+        show("login");
+        // 服务端设了口令时，先探一下 /api/login 的错误文案再决定要不要展示口令栏；
+        // 这里不额外请求，用户点登录后按错误提示自动展开
+        $("pwd").focus();
+      })();
+    </script>
+  </body>
+</html>

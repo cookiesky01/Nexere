@@ -1,0 +1,28 @@
+[package]
+name = "nexere-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nexere 的浏览器端：在一台常开的机器上跑，手机/平板/别人的电脑打开网页就能连所有主机"
+
+[[bin]]
+name = "nexere-web"
+path = "src/main.rs"
+
+[dependencies]
+nexere-core = { package = "nexere-ssh-core", path = "../nexere-core" }
+nexere-vault = { package = "nexere-ssh-vault", path = "../nexere-vault" }
+
+axum = { version = "0.7", features = ["ws", "json"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+anyhow.workspace = true

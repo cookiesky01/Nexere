@@ -1,0 +1,49 @@
+/* Nexere 品牌色：与客户端界面一致的朱红 + 深灰 */
+:root {
+  --md-primary-fg-color: #b03a24;
+  --md-primary-fg-color--light: #c8543d;
+  --md-primary-fg-color--dark: #8a2d1c;
+  --md-accent-fg-color: #e2543c;
+  --md-accent-fg-color--transparent: rgba(226, 84, 60, 0.12);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #b03a24;
+  --md-primary-fg-color--light: #c8543d;
+  --md-primary-fg-color--dark: #8a2d1c;
+  --md-accent-fg-color: #f07a64;
+  --md-accent-fg-color--transparent: rgba(240, 122, 100, 0.16);
+}
+
+.md-typeset img {
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+.md-typeset table:not([class]) {
+  font-size: 0.76rem;
+}
+
+.md-typeset h1 {
+  font-weight: 700;
+}
+
+/* 首页卡片网格 */
+.nexere-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.8rem;
+  margin: 1rem 0 1.4rem;
+}
+
+.nexere-card {
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 10px;
+  padding: 0.85rem 0.95rem;
+  background: rgba(128, 128, 128, 0.05);
+}
+
+.nexere-card strong {
+  display: block;
+  margin-bottom: 0.25rem;
+}

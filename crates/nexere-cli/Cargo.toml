@@ -1,0 +1,22 @@
+[package]
+name = "nexere-ssh-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nexere command line client"
+
+[[bin]]
+name = "nexere"
+path = "src/main.rs"
+
+[dependencies]
+nexere-ssh-core = { path = "../nexere-core" }
+nexere-ssh-vault = { path = "../nexere-vault" }
+tokio.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.27"
+rpassword = "7"
+futures = "0.3"

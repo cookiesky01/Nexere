@@ -1,0 +1,128 @@
+name: CI
+
+# 质量门禁，与本地复验命令保持一致：
+#   cargo fmt --all -- --check
+#   cargo clippy --workspace --no-deps --all-targets -- -D warnings
+#   cargo test --workspace
+#   (cd ui && npm ci && npm run build)          # tsc --noEmit + vite build
+#   (cd apps/desktop/src-tauri && cargo build --release --features custom-protocol)
+#   Assert-VersionConsistency / Assert-DocsSync（installer/common.ps1，在 windows runner 上跑）
+#
+# 注意：工作区包含 nexere-rdp（cpal → Linux 需要 libasound2-dev）与串口 serialport
+# （libudev-dev），桌面端还需要 WebKitGTK / libxdo 等，因此 Linux job 必须先装系统依赖。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 核心库 + 凭据库 + CLI：任何机器都能跑，是质量底线
+  rust:
+    name: Rust（fmt / clippy / test）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Linux 系统依赖（alsa / udev / pkg-config）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libasound2-dev libudev-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（告警即失败）
+        run: cargo clippy --workspace --no-deps --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace
+
+  # 前端：类型检查 + 构建
+  ui:
+    name: UI（tsc / vite build）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci --prefix ui
+
+      - name: 构建（含 tsc --noEmit）
+        run: npm run build --prefix ui
+
+  # 文档同步：版本号 8 处一致 + README/CHANGELOG/FEATURES/ROADMAP/BUG-REVIEW/使用说明
+  # 与 installer/common.ps1 的 Assert-* 完全同一套逻辑（脚本依赖 Windows 路径习惯，放 windows runner）
+  docs:
+    name: 文档与版本同步（Assert-*）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验版本号与文档
+        shell: pwsh
+        run: |
+          . ./installer/common.ps1
+          $v = Assert-VersionConsistency -RepoRoot (Get-Location).Path
+          Assert-DocsSync -RepoRoot (Get-Location).Path -Version $v
+
+  # 桌面端：验证能编译（带 custom-protocol，与本地发布构建一致），不发布
+  desktop:
+    name: 桌面端编译（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 安装 Linux 系统依赖
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget file pkg-config \
+            libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev patchelf \
+            libayatana-appindicator3-dev libasound2-dev libudev-dev libxdo-dev
+
+      - name: 安装前端依赖
+        run: npm ci --prefix ui
+
+      - name: 构建前端
+        run: npm run build --prefix ui
+
+      - name: 编译桌面端（Clippy 告警即失败）
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --no-deps --all-targets -- -D warnings
+
+      - name: 编译桌面端（Release，custom-protocol，LTO=thin）
+        working-directory: apps/desktop/src-tauri
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_BUILD_JOBS: 6
+        run: cargo build --release --features custom-protocol

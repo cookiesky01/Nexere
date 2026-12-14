@@ -1,0 +1,85 @@
+site_name: Nexere 运维台
+site_url: https://nexere.readthedocs.io/
+site_description: 一个窗口，连上所有机器。SSH 终端、SFTP/FTP 文件、RDP/VNC 远程桌面、串口、运维工具台与应用市场。
+repo_url: https://github.com/cookiesky01/Nexere
+repo_name: cookiesky01/Nexere
+edit_uri: edit/main/docs/
+docs_dir: docs
+site_dir: site
+copyright: 2025-2026 Nexere contributors · AGPL-3.0-or-later
+
+theme:
+  name: material
+  language: zh
+  logo: assets/logo.png
+  favicon: assets/logo.png
+  font: false
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: 切换到深色模式
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: 切换到浅色模式
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - search.highlight
+    - search.suggest
+    - toc.follow
+
+exclude_docs: |
+  evidence/
+  copyright/
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+validation:
+  omitted_files: warn
+  not_found: warn
+  absolute_links: ignore
+  unrecognized_links: ignore
+  anchors: ignore
+
+nav:
+  - 首页: index.md
+  - 用户指南: USER-GUIDE.md
+  - 功能清单: FEATURES.md
+  - 架构设计: ARCHITECTURE.md
+  - 更新与发布: RELEASE.md
+  - 验证与证据: EVIDENCE-0.9.3.md
+  - 缺陷审查: BUG-REVIEW.md
+  - 路线图: ROADMAP.md

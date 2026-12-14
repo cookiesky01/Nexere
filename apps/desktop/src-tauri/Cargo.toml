@@ -1,0 +1,54 @@
+[package]
+name = "nexere-desktop"
+version = "0.9.3"
+edition = "2021"
+rust-version = "1.77"
+license = "AGPL-3.0-or-later"
+description = "Nexere · 跨平台远程运维客户端（桌面端外壳）"
+repository = "https://github.com/cookiesky01/Nexere"
+
+# 这个 crate 刻意不加入根 workspace：
+# 它依赖 WebKitGTK 等系统库，在没有桌面环境的服务器上编译会失败，
+# 而根 workspace 只应该保证「核心库 + CLI」在任何机器上都能 `cargo test`。
+[workspace]
+
+# Tauri 2 的约定：带上这个 feature，`generate_context!` 才会把前端资源打进二进制、
+# 走 tauri:// 自定义协议；不带的话它按 tauri.conf.json 的 devUrl 编译，
+# release 版起来就是一个「localhost 拒绝连接」的白页。之前正是漏了这个。
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+# Tauri 2 的移动端（Android / iOS）要求 staticlib / cdylib，桌面端要 rlib
+name = "nexere_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# 串口会话：读写 COM/ttyUSB，配合 nexere_core::serial 的解码器
+serialport = "4"
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+# 系统剪贴板（与 nexere-rdp 的远程桌面剪贴板同一实现；只取文本，不拉图片依赖）
+arboard = { version = "3", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+nexere-ssh-core = { path = "../../../crates/nexere-core" }
+nexere-ssh-vault = { path = "../../../crates/nexere-vault" }
+nexere-rdp = { path = "../../../crates/nexere-rdp" }
+
+[profile.release]
+# 体积优先：Nexere 主打「轻量」，12MB 级安装包是设计目标之一
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

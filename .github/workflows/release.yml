@@ -1,0 +1,221 @@
+name: Release
+
+# 发布工作流（0.9.3 口径）：推送 v* tag 时触发，例如：
+#   git tag v0.9.3 && git push origin v0.9.3
+# 在 windows-latest 上执行 installer/build-portable.ps1 + installer/build-installer.ps1，
+# 生成 setup.exe / portable.zip / .sha256 / SHA256SUMS.txt，并由 gh 发布为非 draft 的
+# GitHub Release（客户端更新检查读 /releases/latest，draft 不会被看到）。
+#
+# 触发与发布口径：
+# - push tag（v*）：构建 + 校验 + 上传 Actions artifact + 发布 GitHub Release。
+#   同一个 tag 重跑是幂等的：已存在 Release 时只更新标题/说明并 `gh release upload --clobber`，
+#   不存在时才 `gh release create`；不重复创建、不报错。
+# - workflow_dispatch：只构建并上传 Actions artifact，不发布 Release；
+#   只有手动选择 tag ref（github.ref 为 refs/tags/v*）时才走发布步骤。
+#
+# 分支 main 的 fmt / clippy / test / UI build / DocsSync 门禁在 ci.yml；本工作流只负责发布产物。
+# 发布版本号来自仓库版本文件（Cargo.toml 为准，当前 0.9.3，8 处同步点由 installer/common.ps1
+# 的 Assert-VersionConsistency 校验；DocsSync 由 build-portable/build-installer 内部校验），
+# 本文件不写死版本号，也不写死任何产物哈希（SHA256SUMS.txt 在构建后现场计算）。
+# 打 tag 前先跑 `cargo test --workspace` 与 `./installer/common.ps1` 的 Assert-* 自检。
+#
+# runner 与本地差异：runner 上用 `choco install nsis` 提供 makensis（本机用 Tauri 自带 3.13），
+# 由「定位 makensis」步骤解析实际路径写入 NEXERE_MAKENSIS，不写死安装目录。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows 安装包 + 便携包
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri -> target
+
+      - name: 安装 NSIS 3（提供 makensis）
+        run: choco install nsis -y --no-progress
+
+      - name: 定位 makensis（写入 NEXERE_MAKENSIS）
+        shell: pwsh
+        run: |
+          $mk = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $mk) { $mk = 'C:\Program Files (x86)\NSIS\makensis.exe' }
+          if (-not (Test-Path -LiteralPath $mk)) {
+            throw "找不到 makensis（choco 安装路径可能变化）：$mk；请检查 NSIS 安装或 Resolve-Makensis 候选路径"
+          }
+          "NEXERE_MAKENSIS=$mk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "makensis = $mk"
+
+      - name: 校验版本文件一致（tag 时同时校验 tag 与版本一致）
+        shell: pwsh
+        run: |
+          . ./installer/common.ps1
+          $ver = Assert-VersionConsistency -RepoRoot (Get-Location).Path
+          Write-Host "版本文件一致：$ver（8 处同步点）"
+          if ("${{ github.ref }}" -like 'refs/tags/*') {
+            $tagVer = "${{ github.ref_name }}".TrimStart('v')
+            if ($tagVer -ne $ver) {
+              throw "tag v$tagVer 与仓库版本 $ver 不一致：请打 v$ver tag，或先统一版本文件后再发布"
+            }
+            Write-Host "tag 与版本一致：v$ver"
+          } else {
+            Write-Host '非 tag 触发：只构建，不发布 Release'
+          }
+
+      - name: 清理发布产物 crate（避免 rust-cache 旧二进制绕过新鲜度校验）
+        shell: pwsh
+        run: |
+          # rust-cache 会恢复 target；只清掉最终产物 crate，强制重新链接出新的 exe，
+          # 保证 build-portable/build-installer 的「产物晚于源码」校验与内嵌版本号都可信。
+          cargo clean --release -p nexere-ssh-cli -p nexere-web
+          if ($LASTEXITCODE -ne 0) { throw "cargo clean（CLI/Web）失败（退出码 $LASTEXITCODE）" }
+          Push-Location 'apps/desktop/src-tauri'
+          try {
+            cargo clean --release -p nexere-desktop
+            if ($LASTEXITCODE -ne 0) { throw "cargo clean（桌面端）失败（退出码 $LASTEXITCODE）" }
+          } finally { Pop-Location }
+
+      - name: 构建并校验（版本 / 文档 / 新鲜度 / PE 版本 / zip 自检）
+        shell: pwsh
+        run: |
+          ./installer/build-portable.ps1
+          ./installer/build-installer.ps1 -Makensis "$env:NEXERE_MAKENSIS"
+
+      - name: 生成 dist/SHA256SUMS.txt 并校验产物
+        shell: pwsh
+        run: |
+          . ./installer/common.ps1
+          $dist = Join-Path (Get-Location).Path 'dist'
+          $pattern = '^Nexere_.+_x64-(setup\.exe|portable\.zip)(\.sha256)?$'
+          $files = @(Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name -match $pattern } | Sort-Object Name)
+          if ($files.Count -ne 4) {
+            throw "dist 中发布产物应恰好 4 个（setup / portable 及各自 .sha256），实际 $($files.Count) 个：$($files.Name -join ', ')"
+          }
+          foreach ($suffix in @('setup.exe', 'setup.exe.sha256', 'portable.zip', 'portable.zip.sha256')) {
+            if (@($files | Where-Object { $_.Name -like "*_x64-$suffix" }).Count -ne 1) {
+              throw "dist 中缺少或多出 *_x64-$suffix 产物：$($files.Name -join ', ')"
+            }
+          }
+          # 先核对两个 .sha256 旁路文件与产物实际哈希一致，防止脚本/产物错配
+          foreach ($f in $files) {
+            if ($f.Name -like '*.sha256') {
+              $target = Join-Path $dist ($f.Name.Substring(0, $f.Name.Length - 7))
+              $expect = ((Get-Content -LiteralPath $f.FullName -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+              $actual = (Get-FileSha256 -Path $target)
+              if ($expect -ne $actual) {
+                throw "校验文件与产物不一致：$($f.Name)（期望 $expect，实际 $actual）"
+              }
+            }
+          }
+          # SHA256SUMS.txt：覆盖 setup、portable 及其 .sha256（4 个文件），格式 `<sha256>  <文件名>`（/ 无关，纯文件名），按名称排序
+          $lines = foreach ($f in $files) { "{0}  {1}" -f (Get-FileSha256 -Path $f.FullName), $f.Name }
+          $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+          Write-Utf8NoBom -Path $sumsPath -Text (($lines -join "`n") + "`n")
+          Write-Host '=== dist/SHA256SUMS.txt ==='
+          Get-Content -LiteralPath $sumsPath
+
+      - name: 上传 Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexere-windows-release
+          if-no-files-found: error
+          path: |
+            dist/Nexere_*_x64-setup.exe
+            dist/Nexere_*_x64-setup.exe.sha256
+            dist/Nexere_*_x64-portable.zip
+            dist/Nexere_*_x64-portable.zip.sha256
+            dist/SHA256SUMS.txt
+
+      - name: 发布 GitHub Release（非 draft；tag 重跑幂等）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # 原生命令非零退出不抛异常，下面逐条检查 $LASTEXITCODE 并给出中文错误
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $dist = Join-Path (Get-Location).Path 'dist'
+          $assets = @(Get-ChildItem -LiteralPath $dist -File | Where-Object {
+              $_.Name -match '^Nexere_.+_x64-(setup\.exe|portable\.zip)(\.sha256)?$' -or $_.Name -eq 'SHA256SUMS.txt'
+            } | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 5) {
+            throw "发布资产应恰好 5 个（setup、portable、两个 .sha256、SHA256SUMS.txt），实际 $($assets.Count) 个：$($assets -join ', ')"
+          }
+
+          # Release 说明：单引号 here-string 不做变量展开，用占位符替换，避免 $ / 反引号被 PowerShell 吃掉；
+          # 不写死任何哈希——校验值以本次构建生成的 SHA256SUMS.txt 为准。
+          $notes = @'
+          Nexere __TAG__ — 跨平台远程运维客户端（SSH · SFTP · RDP · VNC · 串口 · Telnet）。
+
+          ## 安装（Windows 10/11 x64）
+          - 下载 `Nexere___VERSION___x64-setup.exe` 运行即可：per-user 安装、免管理员权限，装到 `%LOCALAPPDATA%\Programs\Nexere`；开始菜单快捷方式 + 可选桌面快捷方式；安装前会检测 Microsoft Edge WebView2 运行时（Win11 自带；Win10 缺失时会引导安装）。
+          - 卸载：设置 → 应用，或开始菜单「卸载 Nexere」。升级/卸载前请先备份 `%USERPROFILE%\.nexere`（主机、凭据库与会话配置都在这里；主密码只存在本地，忘记无法找回）。
+
+          ## 便携版（免安装）
+          - 下载 `Nexere___VERSION___x64-portable.zip`，解压到任意目录后运行 `Nexere.exe`；包内含 `nexere-cli.exe`、`nexere-web.exe`、README/CHANGELOG/LICENSE/使用说明、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/EVIDENCE-0.9.3.md`、截图与包内 `SHA256SUMS.txt`。同样需要 WebView2（Win11 自带；Win10 可能需先安装）。
+          - 便携版与安装版共用 `%USERPROFILE%\.nexere` 数据目录，不要同时运行两个实例。
+
+          ## 手动更新（备用渠道）
+          - 百度网盘：https://pan.baidu.com/s/1t4VF3ucYG6mdZS7T1IoHNQ?pwd=2026 （提取码：2026）。网盘为手动备用渠道、可能滞后；下载后按上面「安装 / 便携版」覆盖即可。若网盘文件哈希与本页 `SHA256SUMS.txt` 不一致，以本页 GitHub Release 资产为准。
+          - 文档与使用指南：https://nexere.readthedocs.io/
+          - 自动检查更新：客户端「检查更新」读取 GitHub Releases 最新正式版（`/releases/latest`；本 Release 为非 draft 正式版），发现新版本后只提示并给出下载入口，不会静默安装，也不会自动上传数据。
+
+          ## 校验方式
+          - 本页附 `SHA256SUMS.txt`，逐行列出 setup、portable 及其 `.sha256` 共 4 个文件的 SHA-256（格式 `<sha256>  <文件名>`）；同名 `.sha256` 旁路文件与 `SHA256SUMS.txt` 对应行一致。
+          - Windows：`Get-FileHash -Algorithm SHA256 .\Nexere___VERSION___x64-setup.exe` 后与 `SHA256SUMS.txt` 对应行比对；或读取 `Nexere___VERSION___x64-setup.exe.sha256` 核对。
+          - Linux / macOS：把本页资产下载到同一目录后执行 `sha256sum -c SHA256SUMS.txt`（或对单个文件 `sha256sum Nexere___VERSION___x64-setup.exe` 后手工比对）。
+          - 校验值由 CI 在构建结束后现场计算（`Get-FileHash`），不写死在 workflow 或文档中；如不一致请勿运行，并在 Issues 反馈。
+
+          ## 平台与范围限制
+          - 仅提供 **Windows x64** 预编译产物（Windows 10 1809+ / 11；需要 WebView2）；Linux / macOS 暂不提供预编译包，请按 README「从源码构建」；不提供后台自动升级（检查更新只提示并跳转下载）。
+          - 数据与凭据只存在本机 `%USERPROFILE%\.nexere`；RDP / VNC / 串口 / Telnet / FTP 等能力依赖目标主机或本机环境，详见 README 与使用说明。
+          - 主密码只存在本地：忘记主密码无法恢复；升级、重装或卸载前请自行备份 `%USERPROFILE%\.nexere`。
+          '@
+          $notes = $notes.Replace('__TAG__', $tag).Replace('__VERSION__', $version)
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          $title = "Nexere $tag"
+          # 幂等：先探测 Release 是否已存在（不存在时 gh 退出码非 0，属正常分支）
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          if ($exists) {
+            Write-Host "Release $tag 已存在：更新标题/说明并覆盖上传资产"
+            gh release edit $tag --title $title --notes-file $notesFile --draft=false
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit 失败（退出码 $LASTEXITCODE）" }
+          } else {
+            Write-Host "创建 Release $tag（非 draft，客户端 /releases/latest 可见）"
+            gh release create $tag --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 失败（退出码 $LASTEXITCODE）" }
+          }
+          foreach ($f in $assets) {
+            gh release upload $tag $f --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败：$f（退出码 $LASTEXITCODE）" }
+          }
+          Write-Host '发布完成，回读 Release：'
+          gh release view $tag --json url,isDraft,isPrerelease,assets --jq '"URL: " + .url + " | draft: " + (.isDraft | tostring) + " | prerelease: " + (.isPrerelease | tostring) + " | assets: " + ([.assets[].name] | join(", "))'
+          if ($LASTEXITCODE -ne 0) { throw "发布后回读失败（退出码 $LASTEXITCODE）" }

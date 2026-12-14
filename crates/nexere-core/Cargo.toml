@@ -1,0 +1,35 @@
+[package]
+name = "nexere-ssh-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Nexere core: SSH sessions, SFTP transfers and port forwarding"
+
+[lib]
+name = "nexere_core"
+path = "src/lib.rs"
+
+[dependencies]
+# 串口会话（交换机 console、单片机、工控设备）
+serialport = "4"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+russh = { version = "0.54", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-sftp = "2"
+bytes = "1"
+futures = "0.3"
+dirs = "5"
+sha2 = "0.10"
+hex = "0.4"
+suppaftp = { version = "6.2.0", features = ["rustls"] }
+rustls-native-certs = "0.8.5"
+des = "0.8.1"
+# VNC 帧走 PNG 压缩再 base64 推给界面：一张 1024×768 的纯色帧只有几 KB，
+# 比直接传 3MB 的 RGBA 原始数据快一个数量级
+png = "0.17"

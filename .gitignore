@@ -1,0 +1,50 @@
+# Rust
+/target
+**/target
+Cargo.lock.bak
+
+# Node
+node_modules/
+ui/dist/
+ui/.vite/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# 截图脚本（本机跑，别提交依赖与中间产物）
+.shots/
+
+# 软著与内部留档（旧品牌 Kestrel / 新品牌 PDF 源稿；仅本地留档，不进公开仓库）
+docs/copyright/
+
+# 测试证据原始产物、设计迭代稿、本地探针输出（仅本地留档，不进公开仓库）
+docs/evidence/
+design/
+/audit-ui-*.json
+/after/
+/supplement/
+
+# 文档站点构建与本地文档虚拟环境
+/site/
+/.venv-docs/
+
+# 打包用的二进制（CI 会生成，不入库）
+*.deb
+*.AppImage
+*.msi
+*.dmg
+
+# 发布产物（本机 dist/ 构建目录，正式分发走 GitHub Releases；不入库）
+dist/
+*.exe
+*.zip
+*.sha256
+
+# 本地开发产物
+*.log
+.DS_Store
+.env
+.env.local
+*.nxr
