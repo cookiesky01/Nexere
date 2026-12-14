@@ -111,9 +111,9 @@
 12. **未纳入 0.9.2 的低优先级后端加固项**：批量执行超时/输出上限与 `batch_cancel` 真实取消、锁库时清空 `tunnels` 及 forward 半关闭、Telnet close 读循环退出、Web 端 token TTL/下载头加固。这些项不影响已验收功能，留在后续迭代处理；0.9.2 已处理应用市场窗口/隧道清理与下载落点相关路径。
 13. **右键菜单与系统剪贴板的边界**：应用内右键菜单仅在桌面端生效，纯浏览器版使用浏览器默认菜单；可编辑输入框保留系统粘贴菜单；系统剪贴板读写依赖桌面会话，纯浏览器环境回退浏览器剪贴板 API；下载同名直接覆盖、不做逐文件确认。
 14. **窄屏 / 缩放**：125% / 150% 用 1152 / 960 宽窗口模拟验证；极端窄窗口下仅保证标签、会话、演示、主题/设置、CPU / MEM / NET 数值与主要操作不消失，次要说明与图表会隐藏；不保证所有信息同屏可见。
-15. **更新检查的边界**：依赖公开的 GitHub Releases API（未认证约 60 次/小时/IP 限流；网络不通时引导手动更新/百度网盘）；只比较版本并给链接，不做签名校验、不自动下载安装。mock 验证当前=最新=0.9.3 时显示「已是最新版本 0.9.3」且默认仓库为 `cookiesky01/Nexere`；真实联网查询需在首次发布后手动核对一次。
-16. **开源协作与发布**：日常修改不自动 push、打 tag、创建 Release 或上传；发布由维护者确认后手动推送 `v*` tag，`release.yml` 用 `GITHUB_TOKEN` 创建非 draft Release；`workflow_dispatch` 只构建 artifact（选中 tag ref 才发布）。首次在 Actions 上构建 Windows 安装包/便携包（NSIS、依赖下载）需按日志校准一次。
-17. **文档站**：<https://nexere.readthedocs.io/> 由 `docs/` 构建（`mkdocs.yml` / `.readthedocs.yaml` / `docs/requirements.txt`）；本地可 `mkdocs build --strict` 验证；RTD 项目连接与首次构建由维护者在 RTD 后台确认。
+15. **更新检查的边界**：依赖公开的 GitHub Releases API（未认证约 60 次/小时/IP 限流；网络不通时引导手动更新/百度网盘）；只比较版本并给链接，不做签名校验、不自动下载安装。mock 验证当前=最新=0.9.3 时显示「已是最新版本 0.9.3」且默认仓库为 `cookiesky01/Nexere`；真实 API 已核对返回 `v0.9.3` 非 draft Release，客户端真实联网点击检查更新仍需在安装版桌面会话中手动核对一次。
+16. **开源协作与发布**：日常修改不自动 push、打 tag、创建 Release 或上传；发布由维护者确认后手动推送 `v*` tag，`release.yml` 用 `GITHUB_TOKEN` 创建非 draft Release；`workflow_dispatch` 只构建 artifact（选中 tag ref 才发布）。0.9.3 首次 Actions 实跑通过（CI 6/6；Release 成功；5 资产齐全，哈希自检一致）；后续以 Actions 日志与 Release 附件为准。
+17. **文档站**：<https://nexere.readthedocs.io/> 由 `docs/` 构建（`mkdocs.yml` / `.readthedocs.yaml` / `docs/requirements.txt`）；本地 `mkdocs build --strict` 已通过；RTD 项目 `nexere` 已关联仓库（默认分支 `main`），但截至发布完成仍为 0 次构建/0 个版本，需维护者在 RTD 后台点击 **Build version**（或确认 GitHub 集成/webhook）触发首次构建；首次构建前站点仍 404。
 18. **公开仓库边界**：原始探针/截图/报告、软著材料、设计稿、本地脚本、临时审计产物，以及 `dist/`、`target/`、`ui/dist/`、`.venv-docs/`、`site/` 等构建/站点产物均为本地留档或本机产物，不入公开仓库；公开文档只引用公开路径（`docs/EVIDENCE-0.9.3.md`、`docs/screenshots/`、`docs/RELEASE.md` 等）。
 
 ## 安装包与便携包怎么做出来的

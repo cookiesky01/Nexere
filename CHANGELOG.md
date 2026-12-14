@@ -43,6 +43,8 @@
 - 更新器 mock 验证：当前=最新=0.9.3 时显示「已是最新版本 0.9.3」并保留默认仓库说明；默认仓库 `cookiesky01/Nexere`；百度网盘手动入口可见。
 - 文档/构建校验：`Assert-VersionConsistency`（8 处 = 0.9.3）、`Assert-DocsSync`、`Assert-ArtifactFresh` 通过；
   本地 setup / portable 自检通过（最终产物以 Release 附件为准）。
+- 发布链路首次实跑：CI 6/6 通过；`v0.9.3` Release 成功，5 个资产齐全，`SHA256SUMS.txt`、`.sha256` 与下载资产核对一致，
+  便携包 48 项清单校验通过；发布记录见 `docs/EVIDENCE-0.9.3.md` §7。
 
 ## 0.9.2 — 2026-12-15
 

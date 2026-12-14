@@ -72,15 +72,16 @@ cd ui; npm run build          # tsc --noEmit + vite build，0 错误
 - **文档同步**：`Assert-DocsSync -Version 0.9.3` 通过（README 产物名、CHANGELOG `## 0.9.3`、FEATURES/ROADMAP/BUG-REVIEW 当前版本、`使用说明.txt` 含 `Nexere 0.9.3`）。
 - **便携包清单**：`Nexere.exe`、`nexere-cli.exe`、`nexere-web.exe`、`README.md`、`CHANGELOG.md`、`LICENSE`、`使用说明.txt`、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/EVIDENCE-0.9.3.md`、`docs/screenshots/`（38 张）、`SHA256SUMS.txt`；`SHA256SUMS.txt` 覆盖除自身外的全部文件；原始探针/截图/报告等内部留档不进包。
 - **构建与 Release**：本地产物仅作自检（`dist/` 不入库，公开文档不写死本地大小/SHA）。正式产物由 `.github/workflows/release.yml` 在维护者确认后手动推送的 `v0.9.3` tag 上构建：`windows-latest` 安装 Rust / Node / NSIS → 构建 UI → `build-portable.ps1` → `build-installer.ps1` → 校验 SHA-256 → 由 `GITHUB_TOKEN` 创建/更新**非 draft** Release（`make_latest`）。本地打包自检与 Actions 结果以当次日志与 Release 附件为准。
+- **0.9.3 发布结果（2026-12-15）**：`main` 首次推送 `da0b078` 后，CI（run `49395523093`）6 个 job 全部通过（Rust fmt/clippy/test、UI、文档版本同步、Windows / Ubuntu / macOS 桌面端 release 编译）；推送 `v0.9.3` 后 Release（run `49398153685`）成功，创建非 draft Release `Nexere v0.9.3`，5 个资产齐全（setup、portable、两个 `.sha256`、`SHA256SUMS.txt`），Release notes 占位符已全部替换。已下载资产核对：`SHA256SUMS.txt` 4 行、同名 `.sha256` 与实算 SHA-256 一致；便携包解压后 48 项全部通过包内 `SHA256SUMS.txt` 校验；`Nexere.exe --version` → `nexere 0.9.3`；setup PE `FileVersion/ProductVersion=0.9.3`；`/releases/latest` 302 到 v0.9.3。公开文档不复制产物哈希，校验值以 Release 附件与 `SHA256SUMS.txt` 为准。
 - **校验方法**：下载 Release 附件中的 `SHA256SUMS.txt`（便携包内也有一份）与 `.sha256`，用 `Get-FileHash <文件> -Algorithm SHA256` 或 `sha256sum -c` 比对；不一致请重新下载，不要运行。
 
 ## 8. 未验证项与边界（如实记录）
 
 1. **真实 RDP 服务端链路**未做端到端验证（探针为 mock 浏览器链路）；TOFU/认证失败/重连/尺寸/剪贴板等为前端与协议层验证。
-2. **真实联网的更新检查**未做自动化断言：mock 覆盖了最新/有新版/默认仓库/迁移；真实 GitHub API 查询、限流与网络异常需在首次发布后手动核对（`设置 → 版本 → 检查更新`）。
-3. **GitHub Actions 首次构建**：`release.yml` / `ci.yml` 的 Windows 构建与依赖（NSIS、Rust/Node 版本）未在本机 git 仓库实际跑过；首次以 Actions 日志校准。
-4. **Read the Docs**：文档站由 `docs/` 构建（`mkdocs.yml` / `.readthedocs.yaml` / `docs/requirements.txt`）；本地可 `mkdocs build --strict` 验证，RTD 项目连接与首次构建由维护者在 RTD 后台确认；`https://nexere.readthedocs.io/` 可达性以线上为准。
-5. **Linux / macOS**：无预编译包、未在本机验证；仅提供源码构建说明。MSI（WiX）未产出。
+2. **真实联网的更新检查**：mock 覆盖了最新/有新版/默认仓库/迁移；公开 API 已核对——`https://api.github.com/repos/cookiesky01/Nexere/releases/latest` 返回 `v0.9.3` 非 draft Release，客户端真实联网点击检查更新（及限流、网络异常提示）仍需在安装版桌面会话中手动核对一次。
+3. **GitHub Actions**：`ci.yml`（6 job）与 `release.yml` 首次实跑均通过，见 §7 发布结果；后续仅需在改动后继续以 Actions 日志为准。
+4. **Read the Docs**：文档站由 `docs/` 构建（`mkdocs.yml` / `.readthedocs.yaml` / `docs/requirements.txt`）；本地 `mkdocs build --strict` 已通过；RTD 项目 `nexere` 已关联仓库（`repository.url=.../Nexere.git`、默认分支 `main`），但截至发布完成 `builds=0`、`versions=0`，需维护者在 RTD 后台点击 **Build version**（或确认 GitHub 集成/webhook）触发首次构建；首次构建前 `https://nexere.readthedocs.io/` 仍为 404。
+5. **Linux / macOS**：CI 已完成 Ubuntu / macOS 桌面端 release 编译（仅编译验证，无工作流产物）；无预编译包，仅提供源码构建说明。MSI（WiX）未产出。
 6. **更新边界**：不自动下载/安装/替换、不做签名校验；百度网盘为手动渠道（提取码 2026）；GitHub 不可达时的回退依赖用户手动下载。
 7. **界面语言**：快捷键速查等个别历史硬编码文案可能残留中文（已知小问题）。
 8. **0.9.2 已列出的其他边界**（RDP 多屏/图片文件剪贴板、VNC ZRLE/Tight、X11 转发、Preview 关闭标签/窗口不入确认、ZMODEM 仅接收、窄屏次要信息隐藏等）保持不变，详见 `BUG-REVIEW.md` 与 `USER-GUIDE.md`。
