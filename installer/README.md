@@ -1,6 +1,6 @@
 # 安装包与发布构建说明
 
-本文件说明 Nexere 0.9.3 的实际发布口径与本机构建方法：
+本文件说明 Nexere 0.9.3 的交付物、本机构建方法与发布流程。
 
 | 平台 | 0.9.3 交付物 | 构建方式 |
 | --- | --- | --- |
@@ -8,7 +8,7 @@
 | Linux x86_64 | **无预编译包**；从源码构建（`cargo build --release --features custom-protocol`，或 `.github/workflows/build.yml` 手动触发 Tauri 打包） | 源码构建 |
 | macOS 11+ | **无预编译包**；从源码构建，需要 Xcode Command Line Tools 与 WebView（系统自带） | 源码构建 |
 
-> 0.9.3 只发布 Windows 预编译包。旧文档里写的 deb / AppImage / dmg / MSI 不在本轮交付范围，README 与 FEATURES 已按此口径改写；`.github/workflows/build.yml` 仅作为三平台 Tauri 打包的备用试编译，不产生正式发布物。**发布/上传由维护者确认后手动执行**（确认 → 手动推送 `v*` tag → Actions 构建并创建非 draft Release）；本地只做自检，公开文档不写死本地产物大小/SHA-256。
+> 0.9.3 只发布 Windows 预编译包，不提供 deb / AppImage / dmg / MSI 成品；`.github/workflows/build.yml` 仅作为三平台 Tauri 打包的备用试编译，不产生正式发布物。**发布/上传由维护者确认后手动执行**（确认 → 手动推送 `v*` tag → Actions 构建并创建非 draft Release）；本地构建只做自检，公开文档不写死本地产物大小 / SHA-256。
 
 ## 一、前置工具
 
@@ -41,13 +41,13 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 1. `ui/`：无 `node_modules` 时先 `npm ci`，再 `npm run build`（`tsc --noEmit` + `vite build`）。
 2. 根目录：`cargo build --release -p nexere-ssh-cli -p nexere-web` → `target\release\nexere.exe`（CLI）与 `nexere-web.exe`。
 3. `apps\desktop\src-tauri`：`CARGO_PROFILE_RELEASE_LTO=thin`、`CARGO_BUILD_JOBS=6` 下 `cargo build --release --features custom-protocol` → `target\release\nexere-desktop.exe`。**必须带 `custom-protocol`**，否则 release 版不会内嵌前端、启动白屏。
-4. 校验后暂存并打包：`Nexere.exe`（桌面端改名）、`nexere-cli.exe`（CLI 改名）、`nexere-web.exe`、`README.md`、`CHANGELOG.md`、`LICENSE`、`使用说明.txt`、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/EVIDENCE-0.9.3.md`、`docs/screenshots/`（38 张），生成 `SHA256SUMS.txt`，压缩为 zip，再自检条目并写 `.sha256` sidecar。**0.9.3 的 zip 共 49 个文件**（`SHA256SUMS.txt` 覆盖其余 48 个）；原始探针/报告只留内部、不进 zip。构建脚本按版本动态查找 `docs/EVIDENCE-<版本>.md`，缺证据文件会直接失败。
+4. 校验后暂存并打包：`Nexere.exe`（桌面端改名）、`nexere-cli.exe`（CLI 改名）、`nexere-web.exe`、`README.md`、`CHANGELOG.md`、`LICENSE`、`使用说明.txt`、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/KNOWN-ISSUES.md`、`docs/screenshots/`（当前 38 张，版本变化时以实际截图数为准），生成 `SHA256SUMS.txt`，压缩为 zip，再自检条目并写 `.sha256` sidecar。**当前 zip 共 49 个文件**（`SHA256SUMS.txt` 覆盖其余 48 个）。构建脚本按版本校验 `docs/KNOWN-ISSUES.md` 等必需文档，缺文件会直接失败。
 
 `build-installer.ps1` 的行为：校验版本/文档/新鲜度/桌面端 PE 版本 → `makensis /V2 nexere.nsi` → 校验生成的 `setup.exe` 的 `FileVersion`/`ProductVersion` 与 `FileDescription` → 写 `.sha256`。
 
 常用参数：`build-portable.ps1` 支持 `-SkipBuild`（复用已构建产物，仍校验）、`-SkipFreshnessCheck`、`-SkipDocSync`、`-Version`、`-DistDir`、`-KeepStage`；`build-installer.ps1` 支持 `-SkipFreshnessCheck`、`-SkipDocSync`、`-Version`、`-Makensis`、`-DistDir`。后三个开关仅调试用，正式出包不要带。
 
-> 文档冻结后、构建前不要改会被 `Assert-DocsSync` 检查的文件。公开文档不写占位符、不写死本地产物大小/SHA；`docs/EVIDENCE-0.9.3.md` 随包分发，其哈希与包内 README / USER-GUIDE 哈希由当次 Release 产物决定。若确需重打 zip，必须重新构建并重算 `SHA256SUMS.txt` 与 `.sha256`。
+> 文档冻结后、构建前不要改会被 `Assert-DocsSync` 检查的文件。公开文档不写占位符、不写死本地产物大小 / SHA；zip 内文档的哈希由当次 Release 产物决定。若确需重打 zip，必须重新构建并重算 `SHA256SUMS.txt` 与 `.sha256`。
 
 ## 三、手工构建（等价命令，排查用）
 
@@ -83,26 +83,25 @@ cd ..\..\..
 7. `installer/nexere.nsi` → `PRODUCT_VERSION`
 8. `installer/nexere.nsi` → `VIProductVersion`（4 段：`<ver>.0`）
 
-`Assert-DocsSync` 检查：`README.md` 出现两个产物名、`CHANGELOG.md` 有 `## <version>`、`docs/FEATURES.md` 与 `docs/ROADMAP.md` 含 `v<version>`、`docs/BUG-REVIEW.md` 含 `<version>`、根目录 `使用说明.txt` 含 `Nexere <version>`。
+`Assert-DocsSync` 检查：`README.md` 出现两个产物名、`CHANGELOG.md` 有 `## <version>`、`docs/FEATURES.md` 与 `docs/ROADMAP.md` 含 `v<version>`、根目录 `使用说明.txt` 含 `Nexere <version>`。
 
 `Assert-ArtifactFresh` 比较产物与源码最新修改时间：CLI/Web 看 `crates/` + 根 `Cargo.toml`/`Cargo.lock`；桌面端额外看 `apps/desktop/src-tauri/src`、`Cargo.toml`、`tauri.conf.json`、`ui/src`、`ui/dist/index.html`、`ui/index.html`、`ui/package.json`、`ui/vite.config.ts`。**只改文档/截图不会使二进制过期；改了上述源码就必须重新构建**。
 
 产物大小与哈希口径：
 
-- **公开文档（README / EVIDENCE / BUG-REVIEW / 使用说明 / USER-GUIDE）不写本地产物大小与 SHA-256**；一律以当次 GitHub Release 附件与 `SHA256SUMS.txt` / `.sha256` 为唯一权威（`0.9.2` 及更早的历史本地数字不再回填）。
+- **公开文档（README / CHANGELOG / 使用说明 / USER-GUIDE / KNOWN-ISSUES 等）不写本地产物大小与 SHA-256**；一律以当次 GitHub Release 附件与 `SHA256SUMS.txt` / `.sha256` 为唯一权威。
 - `SHA256SUMS.txt` 覆盖便携包内除自身外的全部文件；zip 自身哈希以 Release 附件的 `.sha256` 为准（zip 内含文档，无法自含自身哈希）；`setup.exe` 以同名 `.sha256` 为准。
-- `docs/EVIDENCE-0.9.3.md` 随 zip 分发；README / USER-GUIDE / EVIDENCE 的哈希由当次 Release 产物决定，不在公开文档写死。
 
 `nexere-cli.exe` 口径：便携包内命令行程序名为 `nexere-cli.exe`（构建脚本把 `target\release\nexere.exe` 改名为 `nexere-cli.exe` 再打包）；命令行示例中的 `nexere` 指已加入 PATH 的等价命令，在便携包目录里请写作 `.\nexere-cli.exe`。桌面端为 `Nexere.exe`，Web 服务为 `nexere-web.exe`。
 
 ## 五、安装包行为（`installer/nexere.nsi`）
 
 - 安装目录：`%LOCALAPPDATA%\Programs\Nexere`（**per-user，不需要管理员权限**），可选修改；不写 HKLM。
-- 开始菜单快捷方式固定创建；桌面快捷方式在"组件"页可选（默认勾选）。
+- 开始菜单快捷方式固定创建；桌面快捷方式在“组件”页可选（默认勾选）。
 - 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nexere` 卸载项（显示名、版本、发布者、安装目录、图标、大小估算）；卸载时删除安装目录、开始菜单项、桌面快捷方式与卸载注册表项。
 - 安装前检测 WebView2 Runtime（`SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`、`SOFTWARE\Microsoft\EdgeUpdate\Clients\...`、`HKCU\Software\Microsoft\EdgeUpdate\Clients\...` 三处）；缺失时弹窗询问是否打开官方下载页，随后**中止安装**（用户装完 WebView2 后重跑安装程序）。
 - 版本资源：`VIProductVersion` / `VIAddVersionKey`（ProductName、FileDescription、CompanyName、FileVersion、ProductVersion、LegalCopyright）。
-- 卸载只删除程序文件（`Nexere.exe`、`Uninstall.exe`）、安装目录、开始菜单项、桌面快捷方式与 HKCU 下的卸载/安装信息；**不会删除用户数据目录** `%USERPROFILE%\.nexere`（凭据库、配置、SSH/RDP 指纹、审计等）。主密码遗忘无法恢复，卸载/重装前请自行备份。
+- 卸载只删除程序文件（`Nexere.exe`、`Uninstall.exe`）、安装目录、开始菜单项、桌面快捷方式与 HKCU 下的卸载/安装信息；**不会删除用户数据目录** `%USERPROFILE%\.nexere`（凭据库、配置、SSH/RDP 指纹、审计记录等）。主密码遗忘无法恢复，卸载/重装前请自行备份。
 
 ## 六、Linux / macOS 源码构建（0.9.3 无预编译包）
 
@@ -135,7 +134,7 @@ macOS（11+）：装好 Xcode Command Line Tools 与 Node 20+ 后同上命令（
 
 - `.github/workflows/ci.yml`：`fmt` / `clippy --workspace --no-deps --all-targets` / `cargo test --workspace`、`ui` 的 `npm ci` + `npm run build`、桌面端 `cargo test --lib` + `cargo build --release --features custom-protocol`，以及文档同步检查（`Assert-VersionConsistency` / `Assert-DocsSync`）。仅 PR / push 校验，不发布。
 - `.github/workflows/build.yml`：**仅手动触发**的三平台试编译（Tauri 打包 deb/AppImage/nsis/msi/dmg 作为 artifact），不发布、不产生本仓库的正式 setup.exe/portable.zip。
-- `.github/workflows/release.yml`：在维护者确认后**手动推送的 `v*` tag** 上运行于 `windows-latest`：安装 Rust / Node / NSIS → 构建 UI → `installer/build-portable.ps1` → `installer/build-installer.ps1` → 校验 SHA-256 → 用 `GITHUB_TOKEN` 创建/更新**非 draft** Release（`make_latest`，同 tag 重跑幂等），上传 `Nexere_<版本>_x64-setup.exe`、`Nexere_<版本>_x64-portable.zip` 与各自 `.sha256`；`workflow_dispatch` 仅构建并上传 Actions artifact，只有选中 `v*` tag ref 时才进入发布。Linux/macOS 不发布预编译包（沿用"从源码构建"口径）。
+- `.github/workflows/release.yml`：在维护者确认后**手动推送的 `v*` tag** 上运行于 `windows-latest`：安装 Rust / Node / NSIS → 构建 UI → `installer/build-portable.ps1` → `installer/build-installer.ps1` → 校验 SHA-256 → 用 `GITHUB_TOKEN` 创建/更新**非 draft** Release（`make_latest`，同 tag 重跑幂等），上传 `Nexere_<版本>_x64-setup.exe`、`Nexere_<版本>_x64-portable.zip` 与各自 `.sha256`；`workflow_dispatch` 仅构建并上传 Actions artifact，只有选中 `v*` tag ref 时才进入发布。Linux/macOS 不发布预编译包（沿用“从源码构建”口径）。
 - 日常修改**不得自动 push、打 tag、创建 Release 或上传任何文件**；发布由维护者确认后手动执行（详见 `docs/RELEASE.md` 与 `CONTRIBUTING.md`）。
 - CI 尚未在本机 git 仓库实际运行；首次以 Actions 日志校准。CI 与本机命令的差异：CI 需要 `choco install nsis`（或另设 `NEXERE_MAKENSIS`）提供 makensis；Node/Rust 版本以 workflow 为准。
 
@@ -143,16 +142,16 @@ macOS（11+）：装好 Xcode Command Line Tools 与 Node 20+ 后同上命令（
 
 - **桌面端白屏 / "localhost 拒绝连接"**：桌面端构建漏了 `--features custom-protocol`，或 `ui/dist` 未构建/过期；重新 `npm run build` 后按 `--features custom-protocol` 重编桌面端。
 - **`Assert-ArtifactFresh` 失败**：源码比 exe 新。重跑 `build-portable.ps1`（不带 `-SkipBuild`）；只有确认接受旧产物时才加 `-SkipFreshnessCheck`。
-- **`Assert-DocsSync` 失败**：按报错补齐版本号/文档；ROADMAP 要写 `v<version>` 字面量（`当前版本：**v0.9.3**`），BUG-REVIEW 要含 `<version>`，使用说明要含 `Nexere <version>`。
+- **`Assert-DocsSync` 失败**：按报错补齐版本号/文档；ROADMAP 要写 `v<version>` 字面量（`当前版本：**v0.9.3**`），使用说明要含 `Nexere <version>`。
 - **`makensis` 找不到**：设 `NEXERE_MAKENSIS` 或传 `-Makensis`；不要依赖 Tauri 自举下载 NSIS（网络差时会报 `拒绝访问 (os error 5)`）。
 - **PS 5.1 中文乱码/解析错误**：`installer/*.ps1` 必须 UTF-8 with BOM；不要用无 BOM 的 UTF-8 覆盖。
 - **`Bad text encoding: nexere.nsi:1`**：`installer/nexere.nsi` 被去掉了 UTF-8 BOM；重新以 UTF-8 with BOM 保存（NSIS 3.13 必需），不要用默认 ANSI/无 BOM 的编辑器另存。
 - **PS 5.1 把正常进度当错误**：npm / cargo / makensis 往 stderr 写进度时会触发 `NativeCommandError`；打包脚本已用 `Continue` + `$LASTEXITCODE` 处理，手写命令请勿在调用前设 `$ErrorActionPreference='Stop'`。
 - **`ui/package-lock.json` 版本校验失败**：根 `version` 与 `packages[""].version` 两处都要改；PS 5.1 不要直接 `ConvertFrom-Json` 该文件。
-- **便携包缺 `docs/EVIDENCE-*.md`**：`build-portable.ps1` 按版本查找 `docs/EVIDENCE-<version>.md`，缺失会直接失败；先确认证据文件已写并随版本号命名。
+- **便携包缺 `docs/KNOWN-ISSUES.md` 等文档**：`build-portable.ps1` 要求 `docs/FEATURES.md`、`docs/USER-GUIDE.md`、`docs/KNOWN-ISSUES.md` 均存在，缺失会直接失败；补齐后再打包。
 
-## 九、更新检查（0.9.3）与发布口径
+## 九、更新检查（0.9.3）
 
 - `apps/desktop/src-tauri/src/pro.rs` 的 `check_update` 查询 `https://api.github.com/repos/<repo>/releases/latest`（`User-Agent: Nexere-Desktop`，12 秒超时，客户端直连、无中转）；默认仓库 `cookiesky01/Nexere`，空配置回退默认，旧默认 `nexere-ssh/nexere` 自动迁移，用户自填的其他仓库保持不变。
 - UI（`ui/src/components/ProPanels.tsx`）：设置 → 版本；当前版本 = 最新时显示「已是最新版本 0.9.3」，有新版时显示「发现新版本 x.y.z / 前往下载页」与更新摘要，并始终保留默认仓库说明与「手动更新（百度网盘，提取码 2026）」入口；只比较版本并给链接，**不自动下载、不自动安装、不做签名校验**。
-- 更新器单元测试：`update_repo_defaults_to_project`（`cargo test --lib --offline`，desktop 36 项之一）。真实 GitHub 查询需在首次发布后手动核对一次；GitHub 不可达时引导手动更新/百度网盘（见 `docs/EVIDENCE-0.9.3.md` §6/§8）。
+- 真实 GitHub 查询需在首次发布后手动核对一次；GitHub 不可达时引导手动更新 / 百度网盘（详见 `docs/RELEASE.md` 与 `KNOWN-ISSUES.md`）。

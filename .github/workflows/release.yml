@@ -176,7 +176,7 @@ jobs:
           - 卸载：设置 → 应用，或开始菜单「卸载 Nexere」。升级/卸载前请先备份 `%USERPROFILE%\.nexere`（主机、凭据库与会话配置都在这里；主密码只存在本地，忘记无法找回）。
 
           ## 便携版（免安装）
-          - 下载 `Nexere___VERSION___x64-portable.zip`，解压到任意目录后运行 `Nexere.exe`；包内含 `nexere-cli.exe`、`nexere-web.exe`、README/CHANGELOG/LICENSE/使用说明、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/EVIDENCE-0.9.3.md`、截图与包内 `SHA256SUMS.txt`。同样需要 WebView2（Win11 自带；Win10 可能需先安装）。
+          - 下载 `Nexere___VERSION___x64-portable.zip`，解压到任意目录后运行 `Nexere.exe`；包内含 `nexere-cli.exe`、`nexere-web.exe`、README/CHANGELOG/LICENSE/使用说明、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/KNOWN-ISSUES.md`、截图与包内 `SHA256SUMS.txt`。同样需要 WebView2（Win11 自带；Win10 可能需先安装）。
           - 便携版与安装版共用 `%USERPROFILE%\.nexere` 数据目录，不要同时运行两个实例。
 
           ## 手动更新（备用渠道）

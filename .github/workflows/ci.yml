@@ -66,7 +66,7 @@ jobs:
       - name: 构建（含 tsc --noEmit）
         run: npm run build --prefix ui
 
-  # 文档同步：版本号 8 处一致 + README/CHANGELOG/FEATURES/ROADMAP/BUG-REVIEW/使用说明
+  # 文档同步：版本号 8 处一致 + README/CHANGELOG/FEATURES/ROADMAP/使用说明
   # 与 installer/common.ps1 的 Assert-* 完全同一套逻辑（脚本依赖 Windows 路径习惯，放 windows runner）
   docs:
     name: 文档与版本同步（Assert-*）

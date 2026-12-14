@@ -59,7 +59,7 @@ Linux / macOS 当前不提供预编译包，请从源码构建（见 [RELEASE.md
 
 ## 更新
 
-- 应用内「设置 → 版本」检查 `https://github.com/cookiesky01/Nexere/releases`；有新版本时显示更新说明与「前往下载页」。
+- 应用内「设置 → 版本」检查 `https://api.github.com/repos/cookiesky01/Nexere/releases/latest`；有新版本时显示更新说明与「前往下载页」，已是最新时显示当前版本与仓库说明。
 - 同一区域提供百度网盘手动更新入口与提取码 `2026`；下载安装包覆盖安装即可，`~/.nexere` 数据不受影响。
 - 只做版本检查与跳转，**不静默下载或替换自身**。
 - 发布由维护者在 GitHub Actions 中按 `v*` 标签构建；**日常修改不会自动上传**。详见 [更新与发布](RELEASE.md)。
@@ -70,8 +70,7 @@ Linux / macOS 当前不提供预编译包，请从源码构建（见 [RELEASE.md
 - [功能清单](FEATURES.md)：模块逐项状态、边界与未做项。
 - [架构设计](ARCHITECTURE.md)：分层、凭据库格式、端口转发等设计说明。
 - [更新与发布](RELEASE.md)：下载校验、版本策略、CI 发布流程与文档站点。
-- [验证与证据](EVIDENCE-0.9.3.md)：0.9.3 的测试、浏览器探针、截图与构建自检。
-- [缺陷审查](BUG-REVIEW.md)：体检结论、修复清单、已知限制与复验命令。
+- [已知问题](KNOWN-ISSUES.md)：已知限制与兼容性说明。
 - [路线图](ROADMAP.md)：版本节奏、已做 / 计划 / 明确不做。
 
 仓库内还有 [CHANGELOG.md](https://github.com/cookiesky01/Nexere/blob/main/CHANGELOG.md)、[CONTRIBUTING.md](https://github.com/cookiesky01/Nexere/blob/main/CONTRIBUTING.md) 与 [installer/README.md](https://github.com/cookiesky01/Nexere/blob/main/installer/README.md)。
@@ -85,7 +84,7 @@ Linux / macOS 当前不提供预编译包，请从源码构建（见 [RELEASE.md
 - **剪贴板**：优先走系统剪贴板；读取失败明确提示；复制后按设置延迟清空；VNC / RDP 远端写入会重置计时。
 - **右键菜单**：应用内自绘，全局屏蔽 WebView 默认菜单；可编辑输入框保留系统粘贴菜单；菜单项只调用与按钮同源的受控命令。
 - **应用市场**：安装 / 停止 / 卸载均在远端执行；DSH 按实际端口与 token 打开；停止会结束服务并关闭窗口 / 隧道，打开失败会清理隧道。
-- **公开仓库边界**：不包含本机证据原始产物、软著留档、本机路径或任何凭据；发布约定见 [CONTRIBUTING.md](https://github.com/cookiesky01/Nexere/blob/main/CONTRIBUTING.md) 与 [RELEASE.md](RELEASE.md)。
+- **公开仓库边界**：不包含内部资料、本机路径或任何凭据；发布约定见 [CONTRIBUTING.md](https://github.com/cookiesky01/Nexere/blob/main/CONTRIBUTING.md) 与 [RELEASE.md](RELEASE.md)。
 
 ## 平台与已知限制
 
@@ -94,10 +93,10 @@ Linux / macOS 当前不提供预编译包，请从源码构建（见 [RELEASE.md
 - **VNC**：只解 Raw / CopyRect / Hextile；服务端只开 ZRLE / Tight 会黑屏，请在服务端启用 Hextile；剪贴板按 RFB 规范为 Latin-1。
 - **ZMODEM**：终端侧只接入接收（远端 `sz` 下载）；上传（对端 `rz`）尚未接线。
 - **其他**：X11 转发、自动下载安装更新、Android / iOS 未实现；Preview 未保存确认只覆盖切换预览文件 / 退出编辑，直接关标签或窗口仍可能丢改动；纯浏览器版走浏览器默认右键菜单。
-- **界面语言**：主要界面、菜单、协议 / 分类 / 主题 / 语言、批量与更新提示已中英双语；个别历史硬编码文案可能残留中文，欢迎反馈具体位置。
+- **界面语言**：主要界面、菜单、协议 / 分类 / 主题 / 语言、批量与更新提示已中英双语；个别历史文案可能残留中文，欢迎反馈具体位置。
 - **缩放与窄窗**：状态栏优先保留 CPU / MEM / NET 与关键操作；125% / 150% 或窄窗下会隐藏迷你曲线、尺寸等次要项，不保证所有文案都显示。
 
-完整限制与复验命令见 [BUG-REVIEW.md](BUG-REVIEW.md)、[USER-GUIDE.md](USER-GUIDE.md) 与 [EVIDENCE-0.9.3.md](EVIDENCE-0.9.3.md)。
+完整限制与使用注意见 [KNOWN-ISSUES.md](KNOWN-ISSUES.md) 与 [USER-GUIDE.md](USER-GUIDE.md)。
 
 ## 许可证
 

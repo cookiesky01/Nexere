@@ -177,11 +177,6 @@ function Assert-DocsSync {
         $problems.Add("docs/ROADMAP.md 未出现当前版本 v$Version")
     }
 
-    $bugReview = Read-Utf8Text (Join-Path $RepoRoot 'docs\BUG-REVIEW.md')
-    if ($bugReview -notmatch $vEsc) {
-        $problems.Add("docs/BUG-REVIEW.md 未出现 $Version")
-    }
-
     $usagePath = Join-Path $RepoRoot '使用说明.txt'
     if (Test-Path -LiteralPath $usagePath) {
         $usage = Read-Utf8Text $usagePath

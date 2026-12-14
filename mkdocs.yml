@@ -80,6 +80,5 @@ nav:
   - 功能清单: FEATURES.md
   - 架构设计: ARCHITECTURE.md
   - 更新与发布: RELEASE.md
-  - 验证与证据: EVIDENCE-0.9.3.md
-  - 缺陷审查: BUG-REVIEW.md
+  - 已知问题: KNOWN-ISSUES.md
   - 路线图: ROADMAP.md

@@ -150,7 +150,7 @@ try {
     }
     $stageDocs = Join-Path $stage 'docs'
     New-Item -ItemType Directory -Path $stageDocs -Force | Out-Null
-    foreach ($d in @('FEATURES.md', 'USER-GUIDE.md', ("EVIDENCE-$ver.md"))) {
+    foreach ($d in @('FEATURES.md', 'USER-GUIDE.md', 'KNOWN-ISSUES.md')) {
         $srcDoc = Join-Path $repo ("docs\" + $d)
         if (-not (Test-Path -LiteralPath $srcDoc)) { throw "缺少要打包的文档：$srcDoc" }
         Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $stageDocs $d)
@@ -179,7 +179,7 @@ try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
         $entryNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-        $required = @('Nexere.exe', 'nexere-cli.exe', 'nexere-web.exe', 'README.md', 'CHANGELOG.md', 'LICENSE', '使用说明.txt', 'SHA256SUMS.txt', 'docs/FEATURES.md', 'docs/USER-GUIDE.md', "docs/EVIDENCE-$ver.md", 'docs/screenshots/terminal.png')
+        $required = @('Nexere.exe', 'nexere-cli.exe', 'nexere-web.exe', 'README.md', 'CHANGELOG.md', 'LICENSE', '使用说明.txt', 'SHA256SUMS.txt', 'docs/FEATURES.md', 'docs/USER-GUIDE.md', 'docs/KNOWN-ISSUES.md', 'docs/screenshots/terminal.png')
         $missing = @($required | Where-Object { $entryNames -notcontains $_ })
         if ($missing.Count -gt 0) { throw ("便携包自检失败，缺少条目：" + ($missing -join ', ')) }
         $before = @(Get-ChildItem -LiteralPath $stage -Recurse -File).Count
@@ -195,7 +195,7 @@ try {
     Write-Host ("  大小：{0} MB；文件数：{1}（含 SHA256SUMS.txt）" -f $sizeMb, $files.Count)
     Write-Host "  SHA-256：$zipHash"
     Write-Host "  校验文件：$sidecarPath"
-    Write-Host "  内容：Nexere.exe、nexere-cli.exe、nexere-web.exe、README.md、使用说明.txt、LICENSE、CHANGELOG.md、docs/FEATURES.md、docs/USER-GUIDE.md、docs/EVIDENCE-$ver.md、docs/screenshots/、SHA256SUMS.txt"
+    Write-Host "  内容：Nexere.exe、nexere-cli.exe、nexere-web.exe、README.md、使用说明.txt、LICENSE、CHANGELOG.md、docs/FEATURES.md、docs/USER-GUIDE.md、docs/KNOWN-ISSUES.md、docs/screenshots/、SHA256SUMS.txt"
 } finally {
     if (-not $KeepStage) {
         if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }

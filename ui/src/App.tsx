@@ -883,14 +883,14 @@ export default function App() {
           )}
 
           {/*
-            所有标签常驻渲染、只切显隐：切标签不会卸载终端/VNC/RDP，
-            滚动历史、远端画面、文件面板状态都保留；隐藏用 display:none。
+            所有标签常驻渲染、只切显隐：切标签、进运维台/应用市场都不会卸载
+            终端/VNC/RDP；滚动历史、远端画面、文件面板状态与终端回放都保留。
+            注意：这里不能加 `!marketOpen && !opsOpen` 条件，否则返回时终端被
+            重新挂载，xterm 历史会丢，只剩新输出（返回后空白）。
           */}
-          {!marketOpen &&
-            !opsOpen &&
-            tabs.map((tab) => {
+          {tabs.map((tab) => {
               const host = hosts.find((h) => h.id === tab.hostId) ?? null;
-              const active = tab.key === activeKey;
+              const active = tab.key === activeKey && !marketOpen && !opsOpen;
               const paneClass = `tab-pane${active ? "" : " hidden"}`;
               if (tab.kind === "terminal") {
                 const splitId = splits[tab.key];

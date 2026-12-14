@@ -26,26 +26,26 @@ Get-FileHash .\Nexere_0.9.3_x64-setup.exe -Algorithm SHA256
 ## 应用内更新检查
 
 - 入口：**设置 → 版本**。
-- 默认查询 `https://github.com/cookiesky01/Nexere/releases`（`cookiesky01/Nexere`）。查询只读取公开的 GitHub Releases 最新版本信息，不经过任何中转服务。
-- 既不是最新版本时，显示更新说明与「前往下载页」；已是最新时显示「已是最新版本 0.9.3」与当前仓库说明。
+- 默认查询 `https://api.github.com/repos/cookiesky01/Nexere/releases/latest`（仓库 `cookiesky01/Nexere`）。查询只读取公开的 GitHub Releases 最新版本信息，不经过任何中转服务。
+- 发现新版本时，显示新版本号、更新说明与「前往下载页」；已是最新时显示「已是最新版本 0.9.3」与仓库说明。
 - 旧版本配置里的默认仓库 `nexere-ssh/nexere` 会自动迁移为 `cookiesky01/Nexere`；用户自行填写的其他仓库保持不变。
 - 同一区域提供**百度网盘手动更新**入口与提取码 `2026`，用于 GitHub 访问不畅的场景。
 - **不自动下载、不自动替换**：Nexere 只做版本检查与跳转；下载与安装由用户确认。
-- 更新不会修改 `~/.nexere/` 下的凭据库、指纹库、审计与设置；覆盖安装后数据保留（仍建议定期在「设置 → 数据」备份）。
-- 历史版本的安装包请到 Releases 页面选择对应 tag；0.9.3 起不再在公开文档中列出历史产物的本地大小与哈希。
+- 更新不会修改 `~/.nexere/` 下的凭据库、指纹库、审计记录与设置；覆盖安装后数据保留（仍建议定期在「设置 → 数据」备份）。
+- 历史版本的安装包请到 Releases 页面选择对应 tag；公开文档不列产物的本地大小与哈希。
 
 ## 版本策略
 
 - 版本号格式 `主.次.修订`，当前 `0.9.3`。
 - 版本号在 8 处保持一致：根 `Cargo.toml`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json`、`ui/package.json`、`ui/package-lock.json`（顶层与 `packages[""]`）、`installer/nexere.nsi`（`PRODUCT_VERSION` 与 `VIProductVersion`）；构建前由 `installer/common.ps1` 的 `Assert-VersionConsistency` 校验。
-- 文档口径由 `Assert-DocsSync` 校验：README 中出现当前版本的两个产物名；CHANGELOG 有 `## <版本>`；FEATURES / ROADMAP / BUG-REVIEW 对应当前版本；`使用说明.txt` 含当前版本。
-- 版本变更时同步：README、CHANGELOG、`docs/FEATURES.md`、`docs/USER-GUIDE.md`、`docs/ROADMAP.md`、`docs/BUG-REVIEW.md`、`docs/EVIDENCE-<版本>.md`、`docs/RELEASE.md`、`installer/README.md`、`使用说明.txt`。
+- 文档口径由 `Assert-DocsSync` 校验：README 中出现当前版本的两个产物名；CHANGELOG 有 `## <版本>`；FEATURES / ROADMAP 对应当前版本；`使用说明.txt` 含当前版本。
+- 版本变更时同步：README、CHANGELOG、`docs/FEATURES.md`、`docs/USER-GUIDE.md`、`docs/ROADMAP.md`、`docs/KNOWN-ISSUES.md`、`docs/ARCHITECTURE.md`、`docs/RELEASE.md`、`docs/index.md`、`installer/README.md`、`使用说明.txt`。
 
 ## 发布流程（GitHub Actions）
 
 发布由维护者**明确确认后手动执行**，日常修改不会自动上传：
 
-1. 在本地完成修改与验证（测试、浏览器探针、构建自检、文档同步）。
+1. 在本地完成修改与验证（测试、构建自检、文档同步）。
 2. 提交到 `main`；`ci.yml` 运行测试、clippy、文档校验与构建检查。
 3. 维护者确认发布版本与日期后，创建并推送标签：
 
@@ -76,8 +76,8 @@ git push origin v0.9.3
 ## 失败回滚与历史版本
 
 - 历史版本保留在 Releases 页面；不覆盖已发布 tag 的资产。
-- 0.9.2 及更早版本的详细修复记录见 [CHANGELOG.md](https://github.com/cookiesky01/Nexere/blob/main/CHANGELOG.md) 与 [BUG-REVIEW.md](BUG-REVIEW.md)。
-- 旧版本归档只保留在维护者本地 `dist/archive/`（已忽略提交），不进入公开仓库。
+- 各版本变更摘要见 [CHANGELOG.md](https://github.com/cookiesky01/Nexere/blob/main/CHANGELOG.md)；已知限制见 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。
+- 旧版本归档只保留在维护者本地（不进入公开仓库）。
 
 ## 文档站点（Read the Docs）
 
@@ -92,7 +92,7 @@ python -m venv .venv-docs
 .venv-docs/Scripts/python -m mkdocs build --strict
 ```
 
-- 原始探针/截图、软著留档、设计稿、本机脚本等本地留档不进入公开仓库，也不进入 RTD 站点与便携包；`mkdocs.yml` 中已排除本地证据与版权目录。
+- 内部资料（开发记录、设计稿、构建日志等）不进入公开仓库、RTD 站点与便携包；`mkdocs.yml` 已排除对应目录。
 - 文档内互链使用同目录相对路径（如 `USER-GUIDE.md`）；指向仓库文件、Releases、RTD 的链接使用完整 URL。
 - 若 RTD 项目 slug 或默认分支与 `nexere` / `main` 不同，请同步修改 `mkdocs.yml` 的 `site_url`、`repo_url`、`edit_uri` 与 README / 文档中的 RTD 链接。
 
@@ -102,15 +102,15 @@ python -m venv .venv-docs
 
 - `Nexere.exe`（桌面端）、`nexere-cli.exe`、`nexere-web.exe`；
 - `README.md`、`CHANGELOG.md`、`LICENSE`、`使用说明.txt`；
-- `docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/EVIDENCE-<版本>.md`、`docs/screenshots/`（当前 38 张）；
+- `docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/KNOWN-ISSUES.md`、`docs/screenshots/`（当前 38 张）；
 - `SHA256SUMS.txt`（覆盖除自身外的全部文件）。
 
-原始探针/截图、软著留档、设计稿、本机脚本不进便携包，也不进公开仓库。
+内部资料不进入便携包，也不进入公开仓库。
 
 ## 相关文档
 
 - [用户指南](USER-GUIDE.md) §11 / §14：更新面板与数据迁移的逐步说明
-- [CHANGELOG.md](https://github.com/cookiesky01/Nexere/blob/main/CHANGELOG.md)：逐版本变更
+- [KNOWN-ISSUES.md](KNOWN-ISSUES.md)：已知限制与兼容性
+- [CHANGELOG.md](https://github.com/cookiesky01/Nexere/blob/main/CHANGELOG.md)：版本变更历史
 - [CONTRIBUTING.md](https://github.com/cookiesky01/Nexere/blob/main/CONTRIBUTING.md)：开发检查与发布约定
-- [EVIDENCE-0.9.3.md](EVIDENCE-0.9.3.md)：本次构建、测试与验证证据
 - [installer/README.md](https://github.com/cookiesky01/Nexere/blob/main/installer/README.md)：安装包 / 便携包与 Linux / macOS 构建

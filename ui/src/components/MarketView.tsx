@@ -679,9 +679,11 @@ async function openWindow(
     void api.marketClose(forwardId).catch(() => {});
     onClosed?.();
   });
-  w.onCloseRequested(async () => {
-    await api.marketClose(forwardId).catch(() => {});
+  // 关窗不能被 SSH 清理阻塞：先让窗口立即关闭，隧道关闭在后台完成；
+  // 否则 SSH 卡住时用户点 X 会一直没反应（历史“应用关不掉”的根因之一）。
+  w.onCloseRequested(() => {
     onClosed?.();
+    void api.marketClose(forwardId).catch(() => {});
   });
   return { label };
 }

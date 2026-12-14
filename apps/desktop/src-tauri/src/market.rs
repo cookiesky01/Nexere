@@ -252,10 +252,27 @@ for d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$d" ] && PATH="$d:$PATH"; do
 export PATH
 # 已在监听或已有 dsh 的 Web 进程就不重复拉起；[d]sh 写法避免 pgrep 命中本脚本
 if (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null || pgrep -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' >/dev/null 2>&1; then
-  echo "已在运行"
-  # 把日志尾部一并带出：里面是带一次性 token 的访问地址，Rust 侧据此拼 URL
-  tail -n 40 "$HOME/.nexere/dsh.log" 2>/dev/null || true
-  exit 0
+  # 旧版 NEXERE 或手动启动的进程不会把带 token 的地址写进 dsh.log，此时直接打开 `/`
+  # 会落到“authentication required”。能拿到日志里的 token 就复用；拿不到就重启
+  # 一次以取得新的登录地址（token 只存在于当前进程内存，没有别的恢复方式）。
+  if [ -f "$HOME/.nexere/dsh.log" ] && grep -q 'token=' "$HOME/.nexere/dsh.log" 2>/dev/null; then
+    echo "已在运行"
+    # 把日志尾部一并带出：里面是带一次性 token 的访问地址，Rust 侧据此拼 URL
+    tail -n 40 "$HOME/.nexere/dsh.log" 2>/dev/null || true
+    exit 0
+  fi
+  echo "→ 检测到正在运行的 dsh 缺少登录 token，正在重启以获取新的登录地址…"
+  pkill -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 10 ]; do
+    (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null || break
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null; then
+    echo "✗ 检测到 dsh 服务仍在监听 3080（可能是 systemd 或手动启动），但日志里没有带 token 的登录地址；请先停止旧服务，再回到应用市场点「打开」。"
+    exit 4
+  fi
 fi
 DSH_BIN="$(command -v dsh 2>/dev/null)"
 if [ -z "$DSH_BIN" ]; then
@@ -1144,6 +1161,20 @@ mod tests {
         assert!(
             app.launch.contains(r#"tail -n 40 "$HOME/.nexere/dsh.log""#),
             "已在运行分支应 tail 日志以返回带 token 的 URL"
+        );
+        // 旧进程/手动启动的 dsh 日志里没有 token 时，打开 `/` 会被鉴权拦截：
+        // 必须先检查日志里是否有 token=，没有就重启进程拿新 token；杀不掉就明确报错退出。
+        assert!(
+            app.launch.contains("grep -q 'token='"),
+            "已在运行分支应先确认日志里存在带 token 的登录地址"
+        );
+        assert!(
+            app.launch.contains("正在重启以获取新的登录地址"),
+            "没有可用 token 时应重启 dsh 获取新登录地址"
+        );
+        assert!(
+            app.launch.contains("exit 4"),
+            "旧服务无法停止时应明确报错，不能打开无 token 的页面"
         );
         assert!(app.launch.contains("web --no-open >"), "首次启动仍在后台常驻");
         // 端口检测 + 常见安装前缀 PATH 补齐都要在
