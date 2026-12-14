@@ -253,9 +253,23 @@ export PATH
 # 已在监听或已有 dsh 的 Web 进程就不重复拉起；[d]sh 写法避免 pgrep 命中本脚本
 if (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null || pgrep -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' >/dev/null 2>&1; then
   # 旧版 NEXERE 或手动启动的进程不会把带 token 的地址写进 dsh.log，此时直接打开 `/`
-  # 会落到“authentication required”。能拿到日志里的 token 就复用；拿不到就重启
-  # 一次以取得新的登录地址（token 只存在于当前进程内存，没有别的恢复方式）。
+  # 会落到“authentication required”。能拿到**当前进程**写入的 token 就复用；拿不到
+  # 就重启一次以取得新的登录地址（token 只存在于当前进程内存，没有别的恢复方式）。
+  # 日志必须晚于进程启动时间，避免把上一次运行留下的旧 token 当成可用的。
+  LOG_OK=0
   if [ -f "$HOME/.nexere/dsh.log" ] && grep -q 'token=' "$HOME/.nexere/dsh.log" 2>/dev/null; then
+    PID="$(pgrep -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' 2>/dev/null | head -n 1)"
+    if [ -n "$PID" ]; then
+      AGE="$(ps -o etimes= -p "$PID" 2>/dev/null | tr -d ' ')"
+      LOG_TS="$(stat -c %Y "$HOME/.nexere/dsh.log" 2>/dev/null || echo 0)"
+      NOW="$(date +%s)"
+      case "$AGE" in
+        ''|*[!0-9]*) ;;
+        *) [ "$LOG_TS" -ge $((NOW - AGE - 3)) ] && LOG_OK=1 ;;
+      esac
+    fi
+  fi
+  if [ "$LOG_OK" = "1" ]; then
     echo "已在运行"
     # 把日志尾部一并带出：里面是带一次性 token 的访问地址，Rust 侧据此拼 URL
     tail -n 40 "$HOME/.nexere/dsh.log" 2>/dev/null || true
@@ -761,6 +775,12 @@ fn launch_suffix(log: &str, app_path: &str) -> String {
     }
 }
 
+/// DSH 的 Web UI 需要启动日志里的 `?token=` 才能进入；拿不到 token 时宁可报错，
+/// 也不要把不带 token 的地址交给窗口，否则用户只能看到一段 “authentication required”。
+fn launch_has_login_token(app: &MarketApp, suffix: &str) -> bool {
+    app.id != "deepseek-harness" || suffix.contains("token=")
+}
+
 /// 启动一次安装。立刻返回 jobId，输出通过 `market:output` 事件流式推送。
 ///
 /// 命令结构：外层 `setsid -w bash -c` 建一个独立进程组，脚本第一行打印自己的
@@ -943,6 +963,18 @@ pub async fn market_launch(
             .map_err(to_msg)?;
         stdout_for_port = out.stdout_lossy();
         log = format!("{}{}", stdout_for_port, out.stderr_lossy());
+        // 启动脚本用非 0 退出码报告“旧服务停不掉 / 没装 Node / 找不到 dsh”等错误；
+        // 必须原样把日志交回前端，不能继续按默认端口打开一个注定鉴权失败的页面。
+        if let Some(code) = out.exit_code {
+            if code != 0 {
+                let text = log.trim();
+                return Err(if text.is_empty() {
+                    format!("启动脚本失败（退出码 {code}）")
+                } else {
+                    format!("启动失败：\n{text}")
+                });
+            }
+        }
     }
 
     // 2) 端口与请求后缀：launch 脚本可能把真实端口单独打印成一行（宝塔面板改过端口），
@@ -954,6 +986,12 @@ pub async fn market_launch(
         return Err("没能确定服务端口".into());
     }
     let suffix = launch_suffix(&stdout_for_port, app.path);
+    if !launch_has_login_token(&app, &suffix) {
+        return Err(format!(
+            "未能从 DSH 启动日志取得带 token 的登录地址，已取消打开。\n请查看远端 ~/.nexere/dsh.log，或先停止旧的 dsh 进程后重试。\n{}",
+            log.trim()
+        ));
+    }
 
     // 3) 等端口起来（最多 20 秒），顺便验证隧道真的通。
     //    探测用的 channel 用完即关；端口确认前不创建转发，失败不会留下本地端口。
@@ -1176,6 +1214,16 @@ mod tests {
             app.launch.contains("exit 4"),
             "旧服务无法停止时应明确报错，不能打开无 token 的页面"
         );
+        // 仅凭日志里出现 token= 不够：必须是当前进程启动之后写入的，避免复用旧运行的过期 token
+        assert!(
+            app.launch.contains("ps -o etimes="),
+            "需要按进程运行时长校验日志是否属于当前 dsh 进程"
+        );
+        assert!(
+            app.launch.contains("stat -c %Y"),
+            "需要比较日志修改时间与进程启动时间"
+        );
+        assert!(app.launch.contains("LOG_OK"), "日志有效性判断应落成明确标志");
         assert!(app.launch.contains("web --no-open >"), "首次启动仍在后台常驻");
         // 端口检测 + 常见安装前缀 PATH 补齐都要在
         assert!(app.probe.contains("/dev/tcp/127.0.0.1/3080"));
@@ -1185,6 +1233,22 @@ mod tests {
         // 安装脚本的 Node 门槛必须是 24.9+，而不是只挡 <22
         assert!(app.install.contains("NODE_MINOR"), "应检查 minor 版本");
         assert!(app.install.contains("24.9+"));
+    }
+
+    #[test]
+    fn dsh_launch_requires_login_token() {
+        let dsh = APPS
+            .iter()
+            .find(|a| a.id == "deepseek-harness")
+            .expect("dsh 应存在");
+        assert!(!launch_has_login_token(dsh, "/"));
+        assert!(launch_has_login_token(dsh, "/?token=abc123"));
+        // 其他应用不要求 token，保持原行为
+        let code = APPS
+            .iter()
+            .find(|a| a.id == "code-server")
+            .expect("code-server 应存在");
+        assert!(launch_has_login_token(code, "/"));
     }
 
     #[test]
