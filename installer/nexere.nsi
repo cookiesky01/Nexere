@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
 !define PRODUCT_NAME    "Nexere"
-!define PRODUCT_VERSION "0.9.3"
+!define PRODUCT_VERSION "0.9.4"
 !define PRODUCT_PUBLISHER "Nexere"
 !define PRODUCT_EXE     "Nexere.exe"
 !define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nexere"
@@ -19,7 +19,7 @@ InstallDirRegKey HKCU "Software\${PRODUCT_NAME}" "InstallDir"
 RequestExecutionLevel user
 BrandingText "Nexere · 跨平台远程运维客户端"
 
-VIProductVersion "0.9.3.0"
+VIProductVersion "0.9.4.0"
 VIAddVersionKey "ProductName"     "${PRODUCT_NAME}"
 VIAddVersionKey "CompanyName"     "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${PRODUCT_NAME} 安装程序"

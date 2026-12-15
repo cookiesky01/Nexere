@@ -1,6 +1,6 @@
 # Nexere 功能清单
 
-> 对应版本 **v0.9.3**。最后更新：2026-12-15。
+> 对应版本 **v0.9.4**。最后更新：2026-12-15。
 > 图例：✅ 已完成并可用　⚠️ 可用但有已知限制　🚧 计划中　❌ 明确不做
 > 开源仓库：<https://github.com/cookiesky01/Nexere>（AGPL-3.0-or-later）；文档站：<https://nexere.readthedocs.io/>。
 
@@ -87,7 +87,7 @@
 | 右键菜单 | ✅ | 文件/目录条目：上传 / 下载 / 重命名 / 删除 / 新建文件夹 / 压缩 / 解压 / 属性 + 统一“粘贴”；文件区空白：粘贴 / 新建文件夹 / 刷新 / 回到根目录；其它空白区不弹原生菜单 |
 | 下载落点 | ✅ | 本地窗格默认打开 `~/Downloads`（不存在自动创建、失败回退 home）；下载落到本地窗格当前目录；传输条显示 `→ ~/Downloads/文件名` 与「打开文件夹」；同名文件直接覆盖 |
 | 系统剪贴板 | ✅ | 后端 `clipboard_read` / `clipboard_write`（arboard）；跨窗格、本机、远端与 FTP 的复制/粘贴一致；空剪贴板提示“剪贴板为空”，读取/写入失败不静默 |
-| 本机路径栏 | ✅ | 可点击直接手输路径 |
+| 路径栏 | ✅ | 每条窗格独立的第二行全宽路径栏：面包屑分段显示、长路径横向滚动；点击前段跳转，点击当前段或铅笔按钮进入宽编辑框，聚焦高亮，回车跳转、Esc 取消；支持 Windows 盘符、绝对路径与远端 `/` |
 | 记住当前目录 | ✅ | 退出再进来回到上次的目录（设置里可关） |
 | 传输断点续传 | ✅ | 先写 `<目标>.nexere-part`，传完才 `rename`；中断后重传只续自己的半成品，不会把已有同名文件写坏。上传走远端 APPEND，下载走本地 append + 远端 seek |
 | 传输限速 | ✅ | 上传下载共用全局限速，档位 128KB/s ~ 10MB/s；算法是累计式补偿，线路本身就慢时不会二次惩罚 |
@@ -140,7 +140,7 @@
 |---|---|---|
 | Docker Engine | ✅ | 装完宝塔、Uptime Kuma 这类才有地方跑 |
 | 宝塔面板 | ✅ | 图形化运维面板，装完给出 `:8888` |
-| DeepSeek Harness（dsh） | ✅ | Agent 运行框架，装完是本地 Web UI，默认 `:3080`；按实际监听端口与 token 打开 |
+| DeepSeek Harness（dsh） | ✅ | Agent 运行框架，装完是本地 Web UI，默认 `:3080`；按实际监听端口与有效登录 token 打开 |
 | Node.js 24 | ✅ | JS 运行时，code-server / dsh 都靠它 |
 | code-server | ✅ | 浏览器里的 VS Code |
 | Uptime Kuma | ✅ | 自托管监控面板（需 Docker） |
@@ -156,7 +156,7 @@
 | 装完直接打开 | ✅ | 解析端口 → 探活 → 绑本机随机端口 → 走 SSH 隧道 → 内嵌窗口打开；「打开」用 WebviewWindow 并记录，打开失败清理隧道 |
 | 停止运行 | ✅ | 运行中卡片/详情提供「停止」：结束服务并关闭它打开的窗口/隧道，停止后刷新探测；DSH 以 `--no-open` 启动，从 `~/.nexere/dsh.log` 解析实际监听端口与 `?token=` 拼本地转发 URL |
 | 关闭窗口 | ✅ | 应用内嵌窗口可点 X 关闭：释放本机转发，不影响远端服务；关闭后应用仍为运行中，需手动「停止」 |
-| DSH 检测与打开 | ✅ | 检测覆盖常见安装路径与 `dsh web` 进程、`127.0.0.1:3080` 监听；运行中或端口可达即视为已安装且运行中；卡片显示「运行中 / 已安装 / 未安装」，已安装或运行中时按钮为「打开」；检测/安装完成后自动刷新；Node.js 要求 24.9+；旧进程日志缺少 `token=` 时打开会先重启一次 dsh 以恢复鉴权 |
+| DSH 检测与打开 | ✅ | 检测覆盖常见安装路径与 `dsh web` 进程、`127.0.0.1:3080` 监听；运行中或端口可达即视为已安装且运行中；卡片显示「运行中 / 已安装 / 未安装」，已安装或运行中时按钮为「打开」；检测/安装完成后自动刷新；Node.js 要求 24.9+；打开前验证日志中最后一个 `?token=` 地址能否换取当前服务的登录 Cookie（303），有效则复用，失效/缺失 token 时自动重启 dsh；启动后最多等待 20 秒取得有效登录地址，超时或无法停止旧进程会明确报错并取消打开 |
 | 返回终端 | ✅ | 顶部/右下角「返回终端」回到当前标签；点任意标签或侧栏主机也自动关闭应用市场浮层；返回后终端历史与会话保持不变 |
 | 自定义应用 | ✅ | 往 `~/.nexere/market/*.json` 丢一个清单就能进市场，与内置应用同构（可探测/安装/拉起）。脚本以你的权限在远端执行，等于自己 SSH 上去敲 |
 
@@ -177,7 +177,7 @@
 | 剪贴板自动清空 | ✅ | 设置里选 15 秒 ~ 2 分钟；手动复制、右键复制、Ctrl+C、预览复制，以及 VNC CutText / RDP 文本剪贴板写入都从最后一次写入重新计时 |
 | 系统剪贴板 | ✅ | 后端 `clipboard_read` / `clipboard_write`（arboard）；终端/文件右键与快捷键优先系统剪贴板，纯浏览器或降级环境回退浏览器 API；空剪贴板提示“剪贴板为空”，失败不静默 |
 | 右键菜单范围 | ✅ | 应用内自绘菜单（终端 / 文件 / 空白区 / 侧栏主机），全局屏蔽 WebView 默认菜单；可编辑输入框保留系统粘贴菜单；菜单只调用与按钮同源的受控命令，不提供任意命令执行 |
-| 应用市场打开/停止 | ✅ | DSH 以 `--no-open` 启动，按 `~/.nexere/dsh.log` 的实际端口与 `?token=` 拼本地转发 URL 打开；停止结束服务并关闭其窗口/隧道；打开失败清理隧道；`market_close` 只关本地转发 |
+| 应用市场打开/停止 | ✅ | DSH 以 `--no-open` 启动，按 `~/.nexere/dsh.log` 中经当前服务验证有效的实际端口与 `?token=` 拼本地转发 URL 打开；停止结束服务并关闭其窗口/隧道；打开失败清理隧道；`market_close` 只关本地转发 |
 
 ---
 
@@ -202,7 +202,7 @@
 | 窗口尺寸记忆 | ✅ | 存逻辑像素，换缩放比例的屏也能还原；位置越界（拔掉副屏）不恢复 |
 | 托盘 / 开机自启 | ✅ | 默认关闭窗口即收进托盘，托盘菜单可真正退出；自启走 Tauri autostart（Windows 注册表 / Linux autostart / macOS LaunchAgent） |
 | 图文用户指南 | ✅ | [`USER-GUIDE.md`](USER-GUIDE.md) 随便携包分发；README 与 `使用说明.txt` 有入口 |
-| 检查更新与手动更新 | ✅ | 设置 → 版本：显示当前版本（`APP_VERSION`）；「检查更新」查 GitHub Releases 最新版本（默认仓库 `cookiesky01/Nexere`，旧配置 `nexere-ssh/nexere` 自动迁移；12 秒超时、不经过中转）；当前即最新显示「已是最新版本 0.9.3」，有新版本显示「发现新版本 x.y.z」与「前往下载页」；两种状态都保留默认仓库说明与「手动更新（百度网盘，提取码 2026）」入口；只比较版本与给链接，不自动下载、不自动安装 |
+| 检查更新与手动更新 | ✅ | 设置 → 版本：显示当前版本（`APP_VERSION`）；「检查更新」查 GitHub Releases 最新版本（默认仓库 `cookiesky01/Nexere`，旧配置 `nexere-ssh/nexere` 自动迁移；12 秒超时、不经过中转）；当前即最新显示「已是最新版本 0.9.4」，有新版本显示「发现新版本 x.y.z」与「前往下载页」；两种状态都保留默认仓库说明与「手动更新（百度网盘，提取码 2026）」入口；只比较版本与给链接，不自动下载、不自动安装 |
 
 ---
 
@@ -268,4 +268,4 @@
 - 错误信息给出原因 + 下一步，不出现内部错误码原文；
 - 危险操作明确后果（如“不可恢复”），不用“小心哦”这类提示。
 
-文档同步约定：每次发版同时更新 `README.md`、`CHANGELOG.md`、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/ROADMAP.md`、`docs/KNOWN-ISSUES.md`、`docs/ARCHITECTURE.md`、`docs/RELEASE.md`、`docs/index.md`、`CONTRIBUTING.md`、`installer/README.md` 与根目录 `使用说明.txt`；`docs/ARCHITECTURE.md` 在结构或交互模型变化时同步。`installer/nexere.nsi` 的版本资源与 `installer/common.ps1` 的 `Assert-VersionConsistency`（8 个落点）、`Assert-DocsSync`（产物名、`## 0.9.3`、`v0.9.3`、`0.9.3`、`Nexere 0.9.3`）以及 CI 会拦截未同步的提交。公开文档与截图不写本机路径、机器名、人员名与本地产物大小/SHA；产物校验统一以 Release 附件与 `SHA256SUMS.txt` / `.sha256` 为准。`docs/` 内互链用同目录相对路径（`FEATURES.md`、`USER-GUIDE.md`、`KNOWN-ISSUES.md` 等），README / Releases / 文档站外链用完整 URL。
+文档同步约定：每次发版同时更新 `README.md`、`CHANGELOG.md`、`docs/USER-GUIDE.md`、`docs/FEATURES.md`、`docs/ROADMAP.md`、`docs/KNOWN-ISSUES.md`、`docs/ARCHITECTURE.md`、`docs/RELEASE.md`、`docs/index.md`、`CONTRIBUTING.md`、`installer/README.md` 与根目录 `使用说明.txt`；`docs/ARCHITECTURE.md` 在结构或交互模型变化时同步。`installer/nexere.nsi` 的版本资源与 `installer/common.ps1` 的 `Assert-VersionConsistency`（8 个落点）、`Assert-DocsSync`（产物名、`## 0.9.4`、`v0.9.4`、`0.9.4`、`Nexere 0.9.4`）以及 CI 会拦截未同步的提交。公开文档与截图不写本机路径、机器名、人员名与本地产物大小/SHA；产物校验统一以 Release 附件与 `SHA256SUMS.txt` / `.sha256` 为准。`docs/` 内互链用同目录相对路径（`FEATURES.md`、`USER-GUIDE.md`、`KNOWN-ISSUES.md` 等），README / Releases / 文档站外链用完整 URL。

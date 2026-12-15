@@ -93,7 +93,7 @@ pub const APPS: &[MarketApp] = &[
 command -v docker >/dev/null 2>&1 || miss
 p INSTALLED 1
 p VERSION "$(docker --version 2>/dev/null | sed 's/^Docker version //; s/,.*//')"
-p RUNNING "$(systemctl is-active docker 2>/dev/null || echo unknown)"
+p RUNNING "$(systemctl is-active docker 2>/dev/null | grep -qx active && echo 1 || echo 0)"
 "#,
         install: r#"
 set -e
@@ -250,41 +250,56 @@ NPM_G="$(npm prefix -g 2>/dev/null)"
 [ -n "$NPM_G" ] && PATH="$NPM_G/bin:$PATH"
 for d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$d" ] && PATH="$d:$PATH"; done
 export PATH
-# 已在监听或已有 dsh 的 Web 进程就不重复拉起；[d]sh 写法避免 pgrep 命中本脚本
+LOG="$HOME/.nexere/dsh.log"
+mkdir -p "$HOME/.nexere"
+# 从 dsh.log 取最近一次登录地址，并用本地 Node 向正在运行的 dsh 验证：
+# 有效 token 返回 303（与浏览器登录流程一致），失效 token / 没有进程则 401 或连接失败。
+verify_token() {
+  command -v node >/dev/null 2>&1 || return 1
+  timeout 2 node -e '
+const fs = require("fs");
+let text = "";
+try { text = fs.readFileSync(process.argv[1], "utf8"); } catch { process.exit(1); }
+text = text.replace(/\x1b\[[0-9;]*m/g, "");
+const urls = [...text.matchAll(/https?:\/\/[^\s"<>]+/g)].map((m) => m[0]).filter((u) => u.includes("token="));
+const url = urls[urls.length - 1];
+if (!url) process.exit(1);
+const clean = url.replace(/[.,;:)\]}]+$/, "");
+(async () => {
+  try {
+    const res = await fetch(clean, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(1500),
+    });
+    if (res.status === 303) {
+      process.stdout.write(clean);
+      process.exit(0);
+    }
+  } catch {}
+  process.exit(1);
+})();
+' "$LOG" 2>/dev/null
+}
+# 校验通过才复用；不能只凭日志里出现 token=，旧进程的 token 早就在内存里变了。
+URL="$(verify_token)"
+if [ -n "$URL" ]; then
+  echo "已在运行"
+  echo "$URL"
+  exit 0
+fi
+# 已在监听或已有 dsh 的 Web 进程但拿不到有效 token：重启一次取得新的登录地址。
+# [d]sh 写法避免 pgrep 命中本脚本。
 if (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null || pgrep -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' >/dev/null 2>&1; then
-  # 旧版 NEXERE 或手动启动的进程不会把带 token 的地址写进 dsh.log，此时直接打开 `/`
-  # 会落到“authentication required”。能拿到**当前进程**写入的 token 就复用；拿不到
-  # 就重启一次以取得新的登录地址（token 只存在于当前进程内存，没有别的恢复方式）。
-  # 日志必须晚于进程启动时间，避免把上一次运行留下的旧 token 当成可用的。
-  LOG_OK=0
-  if [ -f "$HOME/.nexere/dsh.log" ] && grep -q 'token=' "$HOME/.nexere/dsh.log" 2>/dev/null; then
-    PID="$(pgrep -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' 2>/dev/null | head -n 1)"
-    if [ -n "$PID" ]; then
-      AGE="$(ps -o etimes= -p "$PID" 2>/dev/null | tr -d ' ')"
-      LOG_TS="$(stat -c %Y "$HOME/.nexere/dsh.log" 2>/dev/null || echo 0)"
-      NOW="$(date +%s)"
-      case "$AGE" in
-        ''|*[!0-9]*) ;;
-        *) [ "$LOG_TS" -ge $((NOW - AGE - 3)) ] && LOG_OK=1 ;;
-      esac
-    fi
-  fi
-  if [ "$LOG_OK" = "1" ]; then
-    echo "已在运行"
-    # 把日志尾部一并带出：里面是带一次性 token 的访问地址，Rust 侧据此拼 URL
-    tail -n 40 "$HOME/.nexere/dsh.log" 2>/dev/null || true
-    exit 0
-  fi
-  echo "→ 检测到正在运行的 dsh 缺少登录 token，正在重启以获取新的登录地址…"
+  echo "→ 检测到正在运行的 dsh 缺少有效登录 token，正在重启以获取新的登录地址…"
   pkill -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' 2>/dev/null || true
   i=0
-  while [ "$i" -lt 10 ]; do
+  while [ "$i" -lt 20 ]; do
     (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null || break
     sleep 0.5
     i=$((i + 1))
   done
   if (exec 3<>/dev/tcp/127.0.0.1/3080) 2>/dev/null; then
-    echo "✗ 检测到 dsh 服务仍在监听 3080（可能是 systemd 或手动启动），但日志里没有带 token 的登录地址；请先停止旧服务，再回到应用市场点「打开」。"
+    echo "✗ 检测到 dsh 服务仍在监听 3080（可能是 systemd 或手动启动），且当前登录地址已失效；请先停止旧服务，再回到应用市场点「打开」。"
     exit 4
   fi
 fi
@@ -293,12 +308,23 @@ if [ -z "$DSH_BIN" ]; then
   echo "✗ 没找到 dsh：请先点「安装」，或到应用市场装 Node.js 24 后重试"
   exit 3
 fi
-mkdir -p "$HOME/.nexere"
 # 后台常驻：nohup，断开 SSH 也不会把 UI 带走；--no-open 防止在远端弹浏览器。
-# 终端会打印带一次性 token 的访问地址（形如 http://127.0.0.1:3080/?token=...），由 Rust 侧解析。
-nohup "$DSH_BIN" web --no-open > "$HOME/.nexere/dsh.log" 2>&1 &
-sleep 4
-tail -n 20 "$HOME/.nexere/dsh.log" 2>/dev/null || true
+# 终端会打印带 token 的访问地址（形如 http://127.0.0.1:3080/?token=...），由 Rust 侧解析。
+nohup "$DSH_BIN" web --no-open > "$LOG" 2>&1 &
+# 等待新进程打印并验证登录地址（冷启动慢的机器给足 20 秒）
+i=0
+while [ "$i" -lt 40 ]; do
+  URL="$(verify_token)"
+  if [ -n "$URL" ]; then
+    echo "$URL"
+    exit 0
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+echo "✗ dsh 已启动，但 20 秒内没有取得可用的登录地址；请查看 $LOG"
+tail -n 20 "$LOG" 2>/dev/null || true
+exit 5
 "#,
         stop: r#"
 pkill -f '[d]sh(\.js|/[^[:space:]]*)?[[:space:]]+web' 2>/dev/null || true
@@ -531,8 +557,8 @@ pub(crate) struct ForwardEntry {
 
 #[derive(Default)]
 pub struct MarketState {
-    jobs: Mutex<HashMap<String, Job>>,
-    forwards: Mutex<HashMap<String, ForwardEntry>>,
+    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    forwards: Arc<Mutex<HashMap<String, ForwardEntry>>>,
 }
 
 fn next_job_id() -> String {
@@ -588,7 +614,10 @@ pub async fn market_probe(
     let client = ensure_client(&state, &host_id).await?;
     let script = format!("{PROBE_HEAD}\nset +e\n{}\n", app.probe);
     let out = client
-        .exec(&format!("bash -c {}", shell_quote(&script)))
+        .exec_timeout(
+            &format!("bash -c {}", shell_quote(&script)),
+            std::time::Duration::from_secs(20),
+        )
         .await
         .map_err(to_msg)?;
     let raw = format!("{}{}", out.stdout_lossy(), out.stderr_lossy());
@@ -623,7 +652,11 @@ fn parse_probe(raw: &str, default_port: Option<u16>) -> ProbeResult {
                 }
             }
             "RUNNING" => {
-                running = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                running = v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("active")
+                    || v.eq_ignore_ascii_case("running")
             }
             _ => {}
         }
@@ -822,6 +855,7 @@ pub async fn market_install(
 
     let jid = job_id.clone();
     let market_handle = app_handle.clone();
+    let jobs = Arc::clone(&market.jobs);
 
     // 后台跑，不阻塞命令返回
     tauri::async_runtime::spawn(async move {
@@ -830,16 +864,18 @@ pub async fn market_install(
             Err(e) => {
                 let _ = market_handle.emit(
                     "market:done",
-                    serde_json::json!({ "jobId": jid, "code": -1, "error": to_msg(e) }),
+                    serde_json::json!({ "jobId": jid.clone(), "code": -1, "error": to_msg(e) }),
                 );
+                jobs.lock().await.remove(&jid);
                 return;
             }
         };
         if let Err(e) = channel.exec(true, cmd.as_bytes().to_vec()).await {
             let _ = market_handle.emit(
                 "market:done",
-                serde_json::json!({ "jobId": jid, "code": -1, "error": to_msg(e) }),
+                serde_json::json!({ "jobId": jid.clone(), "code": -1, "error": to_msg(e) }),
             );
+            jobs.lock().await.remove(&jid);
             return;
         }
 
@@ -886,10 +922,20 @@ pub async fn market_install(
             }
         }
         let _ = channel.close().await;
-        let _ = market_handle.emit(
-            "market:done",
-            serde_json::json!({ "jobId": jid, "code": code.unwrap_or(0) }),
-        );
+        // 没有收到 ExitStatus（SSH 断开/通道异常关闭）不能当成成功，更不能报“安装完成”
+        let (code, error) = match code {
+            Some(c) => (c, None),
+            None => (
+                -1,
+                Some("安装通道意外关闭，未收到退出码，安装可能未完成；请重新检测状态".to_string()),
+            ),
+        };
+        let payload = match &error {
+            Some(err) => serde_json::json!({ "jobId": jid.clone(), "code": code, "error": err }),
+            None => serde_json::json!({ "jobId": jid.clone(), "code": code }),
+        };
+        let _ = market_handle.emit("market:done", payload);
+        jobs.lock().await.remove(&jid);
     });
 
     Ok(job_id)
@@ -918,6 +964,7 @@ pub async fn market_job_ctl(
     };
     let client = ensure_client(&state, &host_id).await?;
 
+    let is_cancel = action == "cancel";
     let cmd = match action.as_str() {
         "pause" => format!("kill -STOP -- -{pgid}"),
         "resume" => format!("kill -CONT -- -{pgid}"),
@@ -930,7 +977,14 @@ pub async fn market_job_ctl(
         }
         other => return Err(format!("未知操作：{other}")),
     };
-    client.exec(&cmd).await.map_err(to_msg)?;
+    client
+        .exec_timeout(&cmd, std::time::Duration::from_secs(15))
+        .await
+        .map_err(to_msg)?;
+    // 取消后立即清理任务句柄，避免结束后的旧 jobId 再对复用中的 pgid 发信号
+    if is_cancel {
+        market.jobs.lock().await.remove(&job_id);
+    }
     Ok(())
 }
 
@@ -958,7 +1012,10 @@ pub async fn market_launch(
     let mut stdout_for_port = String::new();
     if !app.launch.trim().is_empty() {
         let out = client
-            .exec(&format!("bash -c {}", shell_quote(app.launch)))
+            .exec_timeout(
+                &format!("bash -c {}", shell_quote(app.launch)),
+                std::time::Duration::from_secs(45),
+            )
             .await
             .map_err(to_msg)?;
         stdout_for_port = out.stdout_lossy();
@@ -1065,7 +1122,10 @@ pub async fn market_stop(
     }
     let client = ensure_client(&state, &host_id).await?;
     let out = client
-        .exec(&format!("bash -c {}", shell_quote(app.stop)))
+        .exec_timeout(
+            &format!("bash -c {}", shell_quote(app.stop)),
+            std::time::Duration::from_secs(15),
+        )
         .await
         .map_err(to_msg)?;
 
@@ -1146,6 +1206,14 @@ mod tests {
     }
 
     #[test]
+    fn probe_accepts_systemd_active_as_running() {
+        // systemctl is-active 的原始输出是 active，不能因此把运行中的 Docker 判成未运行。
+        let r = parse_probe("__NEXERE_INSTALLED__=1\n__NEXERE_RUNNING__=active\n", None);
+        assert!(r.installed);
+        assert!(r.running);
+    }
+
+    #[test]
     fn probe_missing_commands_is_not_installed() {
         let r = parse_probe("bash: nginx: command not found\n", Some(80));
         assert!(!r.installed);
@@ -1195,16 +1263,19 @@ mod tests {
         assert!(app.stop.contains("pkill -f"), "stop 要真正杀掉 dsh 的 Web 进程");
         // 首次启动用 --no-open，避免在远端（无桌面环境）弹浏览器；URL 仍会打印到日志
         assert!(app.launch.contains("--no-open"), "launch 要带 --no-open");
-        // 已在运行分支要把日志尾部（带 token 的 URL）带出来，否则拿不到鉴权地址
+        // 旧进程/手动启动的 dsh 日志里可能没有 token，或 token 已随进程重启失效：
+        // 不能只 grep token=，要用当前运行的服务实际验证（303 = 有效，401 = 失效）。
         assert!(
-            app.launch.contains(r#"tail -n 40 "$HOME/.nexere/dsh.log""#),
-            "已在运行分支应 tail 日志以返回带 token 的 URL"
+            app.launch.contains("verify_token"),
+            "launch 应通过 verify_token 校验登录地址"
         );
-        // 旧进程/手动启动的 dsh 日志里没有 token 时，打开 `/` 会被鉴权拦截：
-        // 必须先检查日志里是否有 token=，没有就重启进程拿新 token；杀不掉就明确报错退出。
         assert!(
-            app.launch.contains("grep -q 'token='"),
-            "已在运行分支应先确认日志里存在带 token 的登录地址"
+            app.launch.contains("redirect: \"manual\""),
+            "校验 token 时不要跟随重定向，直接判断 303"
+        );
+        assert!(
+            app.launch.contains("res.status === 303"),
+            "有效 token 必须由服务返回 303 才能复用"
         );
         assert!(
             app.launch.contains("正在重启以获取新的登录地址"),
@@ -1214,16 +1285,15 @@ mod tests {
             app.launch.contains("exit 4"),
             "旧服务无法停止时应明确报错，不能打开无 token 的页面"
         );
-        // 仅凭日志里出现 token= 不够：必须是当前进程启动之后写入的，避免复用旧运行的过期 token
+        // 启动后要轮询等待新的登录地址，而不是固定 sleep 后只 tail 日志
         assert!(
-            app.launch.contains("ps -o etimes="),
-            "需要按进程运行时长校验日志是否属于当前 dsh 进程"
+            app.launch.contains("while [ \"$i\" -lt 40 ]"),
+            "新进程启动后应轮询等待可用的登录地址"
         );
         assert!(
-            app.launch.contains("stat -c %Y"),
-            "需要比较日志修改时间与进程启动时间"
+            !app.launch.contains("sleep 4"),
+            "不应再用固定 sleep 4 赌冷启动速度"
         );
-        assert!(app.launch.contains("LOG_OK"), "日志有效性判断应落成明确标志");
         assert!(app.launch.contains("web --no-open >"), "首次启动仍在后台常驻");
         // 端口检测 + 常见安装前缀 PATH 补齐都要在
         assert!(app.probe.contains("/dev/tcp/127.0.0.1/3080"));

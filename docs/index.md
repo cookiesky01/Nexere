@@ -13,7 +13,7 @@
 
 ![Nexere 终端界面](screenshots/terminal.png)
 
-> 当前版本 **0.9.3** · Windows 10/11 x64 · AGPL-3.0-or-later · 截图来自仓库内 UI 的演示模式；全部 38 张见 [USER-GUIDE.md](USER-GUIDE.md) 与 `docs/screenshots/`。
+> 当前版本 **0.9.4** · Windows 10/11 x64 · AGPL-3.0-or-later · 截图来自仓库内 UI 的演示模式；全部 38 张见 [USER-GUIDE.md](USER-GUIDE.md) 与 `docs/screenshots/`。
 
 ## 为什么是 Nexere
 
@@ -31,7 +31,7 @@
 ### 1. 下载安装
 
 - **GitHub Releases（推荐）**：<https://github.com/cookiesky01/Nexere/releases/latest>  
-  下载 `Nexere_0.9.3_x64-setup.exe`（安装版）或 `Nexere_0.9.3_x64-portable.zip`（免安装）。
+  下载 `Nexere_0.9.4_x64-setup.exe`（安装版）或 `Nexere_0.9.4_x64-portable.zip`（免安装）。
 - **百度网盘（GitHub 访问不畅时）**：<https://pan.baidu.com/s/1t4VF3ucYG6mdZS7T1IoHNQ?pwd=2026>，提取码 `2026`。  
   也可以在应用内打开「设置 → 版本」点击手动更新入口。
 - **校验**：以 Release 附件的 `SHA256SUMS.txt` 与 `.sha256` 为准；PowerShell 使用 `Get-FileHash <文件> -Algorithm SHA256`。

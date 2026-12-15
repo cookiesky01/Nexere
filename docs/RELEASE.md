@@ -16,7 +16,7 @@
 2. 在下载目录执行：
 
 ```powershell
-Get-FileHash .\Nexere_0.9.3_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Nexere_0.9.4_x64-setup.exe -Algorithm SHA256
 ```
 
 3. 与 `SHA256SUMS.txt` / `.sha256` 中的值比对；不一致请重新下载，不要运行。
@@ -27,7 +27,7 @@ Get-FileHash .\Nexere_0.9.3_x64-setup.exe -Algorithm SHA256
 
 - 入口：**设置 → 版本**。
 - 默认查询 `https://api.github.com/repos/cookiesky01/Nexere/releases/latest`（仓库 `cookiesky01/Nexere`）。查询只读取公开的 GitHub Releases 最新版本信息，不经过任何中转服务。
-- 发现新版本时，显示新版本号、更新说明与「前往下载页」；已是最新时显示「已是最新版本 0.9.3」与仓库说明。
+- 发现新版本时，显示新版本号、更新说明与「前往下载页」；已是最新时显示「已是最新版本 0.9.4」与仓库说明。
 - 旧版本配置里的默认仓库 `nexere-ssh/nexere` 会自动迁移为 `cookiesky01/Nexere`；用户自行填写的其他仓库保持不变。
 - 同一区域提供**百度网盘手动更新**入口与提取码 `2026`，用于 GitHub 访问不畅的场景。
 - **不自动下载、不自动替换**：Nexere 只做版本检查与跳转；下载与安装由用户确认。
@@ -36,7 +36,7 @@ Get-FileHash .\Nexere_0.9.3_x64-setup.exe -Algorithm SHA256
 
 ## 版本策略
 
-- 版本号格式 `主.次.修订`，当前 `0.9.3`。
+- 版本号格式 `主.次.修订`，当前 `0.9.4`。
 - 版本号在 8 处保持一致：根 `Cargo.toml`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json`、`ui/package.json`、`ui/package-lock.json`（顶层与 `packages[""]`）、`installer/nexere.nsi`（`PRODUCT_VERSION` 与 `VIProductVersion`）；构建前由 `installer/common.ps1` 的 `Assert-VersionConsistency` 校验。
 - 文档口径由 `Assert-DocsSync` 校验：README 中出现当前版本的两个产物名；CHANGELOG 有 `## <版本>`；FEATURES / ROADMAP 对应当前版本；`使用说明.txt` 含当前版本。
 - 版本变更时同步：README、CHANGELOG、`docs/FEATURES.md`、`docs/USER-GUIDE.md`、`docs/ROADMAP.md`、`docs/KNOWN-ISSUES.md`、`docs/ARCHITECTURE.md`、`docs/RELEASE.md`、`docs/index.md`、`installer/README.md`、`使用说明.txt`。
@@ -50,9 +50,9 @@ Get-FileHash .\Nexere_0.9.3_x64-setup.exe -Algorithm SHA256
 3. 维护者确认发布版本与日期后，创建并推送标签：
 
 ```bash
-git tag -a v0.9.3 -m "Nexere 0.9.3"
+git tag -a v0.9.4 -m "Nexere 0.9.4"
 git push origin main
-git push origin v0.9.3
+git push origin v0.9.4
 ```
 
 4. `release.yml` 在 `windows-latest` 上：检出 → 安装 Rust / Node / NSIS → 构建 UI → `build-portable.ps1` → `build-installer.ps1` → 校验 SHA-256 → 由 Actions 的 `GITHUB_TOKEN` 创建/更新 Release（**非 draft**，`make_latest`）。
@@ -63,7 +63,7 @@ git push origin v0.9.3
 
 ### 发布失败时
 
-- 若 Actions 在创建 Release 前失败：修复后删除并重新打 tag（`git push origin :refs/tags/v0.9.3` 后再推）。
+- 若 Actions 在创建 Release 前失败：修复后删除并重新打 tag（`git push origin :refs/tags/v0.9.4` 后再推）。
 - 若已生成错误 Release：先在 GitHub Releases 删除该 Release 与 tag，再修复并重推；不要在旧 tag 上重复上传不同内容的资产。
 - 若仅有部分资产上传失败：重新运行失败的 workflow job（`workflow_dispatch` 或 rerun），由工作流重新校验并补齐。
 

@@ -1,14 +1,14 @@
 # 安装包与发布构建说明
 
-本文件说明 Nexere 0.9.3 的交付物、本机构建方法与发布流程。
+本文件说明 Nexere 0.9.4 的交付物、本机构建方法与发布流程。
 
-| 平台 | 0.9.3 交付物 | 构建方式 |
+| 平台 | 0.9.4 交付物 | 构建方式 |
 | --- | --- | --- |
-| Windows x64 | GitHub Releases 附件：`Nexere_0.9.3_x64-setup.exe`（NSIS 安装包）、`Nexere_0.9.3_x64-portable.zip`（免安装）与各自 `.sha256` | GitHub Actions（`v0.9.3` tag）或本机脚本 + makensis，见下 |
+| Windows x64 | GitHub Releases 附件：`Nexere_0.9.4_x64-setup.exe`（NSIS 安装包）、`Nexere_0.9.4_x64-portable.zip`（免安装）与各自 `.sha256` | GitHub Actions（`v0.9.4` tag）或本机脚本 + makensis，见下 |
 | Linux x86_64 | **无预编译包**；从源码构建（`cargo build --release --features custom-protocol`，或 `.github/workflows/build.yml` 手动触发 Tauri 打包） | 源码构建 |
 | macOS 11+ | **无预编译包**；从源码构建，需要 Xcode Command Line Tools 与 WebView（系统自带） | 源码构建 |
 
-> 0.9.3 只发布 Windows 预编译包，不提供 deb / AppImage / dmg / MSI 成品；`.github/workflows/build.yml` 仅作为三平台 Tauri 打包的备用试编译，不产生正式发布物。**发布/上传由维护者确认后手动执行**（确认 → 手动推送 `v*` tag → Actions 构建并创建非 draft Release）；本地构建只做自检，公开文档不写死本地产物大小 / SHA-256。
+> 0.9.4 只发布 Windows 预编译包，不提供 deb / AppImage / dmg / MSI 成品；`.github/workflows/build.yml` 仅作为三平台 Tauri 打包的备用试编译，不产生正式发布物。**发布/上传由维护者确认后手动执行**（确认 → 手动推送 `v*` tag → Actions 构建并创建非 draft Release）；本地构建只做自检，公开文档不写死本地产物大小 / SHA-256。
 
 ## 一、前置工具
 
@@ -33,8 +33,8 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 
 本地产物（仅自检，`dist/` 不入公开仓库；正式产物以 GitHub Releases 附件为准）：
 
-- `dist\Nexere_0.9.3_x64-portable.zip` 与 `.sha256`
-- `dist\Nexere_0.9.3_x64-setup.exe` 与 `.sha256`
+- `dist\Nexere_0.9.4_x64-portable.zip` 与 `.sha256`
+- `dist\Nexere_0.9.4_x64-setup.exe` 与 `.sha256`
 
 `build-portable.ps1` 的行为（步骤与手工命令等价）：
 
@@ -103,7 +103,7 @@ cd ..\..\..
 - 版本资源：`VIProductVersion` / `VIAddVersionKey`（ProductName、FileDescription、CompanyName、FileVersion、ProductVersion、LegalCopyright）。
 - 卸载只删除程序文件（`Nexere.exe`、`Uninstall.exe`）、安装目录、开始菜单项、桌面快捷方式与 HKCU 下的卸载/安装信息；**不会删除用户数据目录** `%USERPROFILE%\.nexere`（凭据库、配置、SSH/RDP 指纹、审计记录等）。主密码遗忘无法恢复，卸载/重装前请自行备份。
 
-## 六、Linux / macOS 源码构建（0.9.3 无预编译包）
+## 六、Linux / macOS 源码构建（0.9.4 无预编译包）
 
 Linux（Ubuntu 22.04+ 参考）：
 
@@ -128,7 +128,7 @@ cargo build --release -p nexere-ssh-cli -p nexere-web
 
 macOS（11+）：装好 Xcode Command Line Tools 与 Node 20+ 后同上命令（`ui` 构建 → `cargo build --release -p nexere-ssh-cli -p nexere-web` → 桌面端 `cargo build --release --features custom-protocol`）；本地无签名时 Gatekeeper 会拦截，正式分发需要 Apple 开发者证书并在 `tauri.conf.json` 的 `bundle.macOS` 配置签名/公证。
 
-0.9.3 不提供 `.deb` / `.AppImage` / `.dmg` / `.msi` 成品；如后续恢复，`bundle.targets` 与 CI 需另行对齐。
+0.9.4 不提供 `.deb` / `.AppImage` / `.dmg` / `.msi` 成品；如后续恢复，`bundle.targets` 与 CI 需另行对齐。
 
 ## 七、CI 与发布说明
 
@@ -142,7 +142,7 @@ macOS（11+）：装好 Xcode Command Line Tools 与 Node 20+ 后同上命令（
 
 - **桌面端白屏 / "localhost 拒绝连接"**：桌面端构建漏了 `--features custom-protocol`，或 `ui/dist` 未构建/过期；重新 `npm run build` 后按 `--features custom-protocol` 重编桌面端。
 - **`Assert-ArtifactFresh` 失败**：源码比 exe 新。重跑 `build-portable.ps1`（不带 `-SkipBuild`）；只有确认接受旧产物时才加 `-SkipFreshnessCheck`。
-- **`Assert-DocsSync` 失败**：按报错补齐版本号/文档；ROADMAP 要写 `v<version>` 字面量（`当前版本：**v0.9.3**`），使用说明要含 `Nexere <version>`。
+- **`Assert-DocsSync` 失败**：按报错补齐版本号/文档；ROADMAP 要写 `v<version>` 字面量（`当前版本：**v0.9.4**`），使用说明要含 `Nexere <version>`。
 - **`makensis` 找不到**：设 `NEXERE_MAKENSIS` 或传 `-Makensis`；不要依赖 Tauri 自举下载 NSIS（网络差时会报 `拒绝访问 (os error 5)`）。
 - **PS 5.1 中文乱码/解析错误**：`installer/*.ps1` 必须 UTF-8 with BOM；不要用无 BOM 的 UTF-8 覆盖。
 - **`Bad text encoding: nexere.nsi:1`**：`installer/nexere.nsi` 被去掉了 UTF-8 BOM；重新以 UTF-8 with BOM 保存（NSIS 3.13 必需），不要用默认 ANSI/无 BOM 的编辑器另存。
@@ -150,8 +150,8 @@ macOS（11+）：装好 Xcode Command Line Tools 与 Node 20+ 后同上命令（
 - **`ui/package-lock.json` 版本校验失败**：根 `version` 与 `packages[""].version` 两处都要改；PS 5.1 不要直接 `ConvertFrom-Json` 该文件。
 - **便携包缺 `docs/KNOWN-ISSUES.md` 等文档**：`build-portable.ps1` 要求 `docs/FEATURES.md`、`docs/USER-GUIDE.md`、`docs/KNOWN-ISSUES.md` 均存在，缺失会直接失败；补齐后再打包。
 
-## 九、更新检查（0.9.3）
+## 九、更新检查（0.9.4）
 
 - `apps/desktop/src-tauri/src/pro.rs` 的 `check_update` 查询 `https://api.github.com/repos/<repo>/releases/latest`（`User-Agent: Nexere-Desktop`，12 秒超时，客户端直连、无中转）；默认仓库 `cookiesky01/Nexere`，空配置回退默认，旧默认 `nexere-ssh/nexere` 自动迁移，用户自填的其他仓库保持不变。
-- UI（`ui/src/components/ProPanels.tsx`）：设置 → 版本；当前版本 = 最新时显示「已是最新版本 0.9.3」，有新版时显示「发现新版本 x.y.z / 前往下载页」与更新摘要，并始终保留默认仓库说明与「手动更新（百度网盘，提取码 2026）」入口；只比较版本并给链接，**不自动下载、不自动安装、不做签名校验**。
+- UI（`ui/src/components/ProPanels.tsx`）：设置 → 版本；当前版本 = 最新时显示「已是最新版本 0.9.4」，有新版时显示「发现新版本 x.y.z / 前往下载页」与更新摘要，并始终保留默认仓库说明与「手动更新（百度网盘，提取码 2026）」入口；只比较版本并给链接，**不自动下载、不自动安装、不做签名校验**。
 - 真实 GitHub 查询需在首次发布后手动核对一次；GitHub 不可达时引导手动更新 / 百度网盘（详见 `docs/RELEASE.md` 与 `KNOWN-ISSUES.md`）。

@@ -18,7 +18,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useT } from "../i18n";
-import { copyText } from "../clipboard";
+import { copyText, readClipboard } from "../clipboard";
 import type { VncInfo } from "../types";
 import { IconAlert, IconClipboard, IconExpand, IconRefresh } from "./Icons";
 
@@ -103,6 +103,8 @@ export default function VncView({ hostId, onError }: Props) {
   const infoRef = useRef<VncInfo | null>(null);
   const runRef = useRef(0);
   const maskRef = useRef(0);
+  /** 当前按下的 keysym，失焦/离开画面时统一抬起，避免远端卡键 */
+  const pressedRef = useRef<Set<number>>(new Set());
   // 回调放 ref：父组件重渲染不能导致重连（重连会清空远端画面）
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -157,6 +159,8 @@ export default function VncView({ hostId, onError }: Props) {
     // 先关旧会话，再连新的；旧帧循环的 run 已不匹配，会自行退出
     const oldId = infoRef.current?.id;
     infoRef.current = null;
+    pressedRef.current.clear();
+    maskRef.current = 0;
     if (oldId) void api.vncClose(oldId).catch(() => {});
     setInfo(null);
     setFps(0);
@@ -172,10 +176,12 @@ export default function VncView({ hostId, onError }: Props) {
       setInfo(vi);
       const c = canvasRef.current;
       if (c) {
-        c.width = vi.width;
-        c.height = vi.height;
+        // 高分屏下让画布后备存储跟随 DPR，否则在 125%/150% 缩放下画面会发糊
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        c.width = Math.max(1, Math.round(vi.width * dpr));
+        c.height = Math.max(1, Math.round(vi.height * dpr));
         const ctx = c.getContext("2d");
-        ctx?.fillRect(0, 0, vi.width, vi.height);
+        ctx?.fillRect(0, 0, c.width, c.height);
       }
       requestAnimationFrame(() => layoutRef.current());
       setStatus("live");
@@ -207,7 +213,7 @@ export default function VncView({ hostId, onError }: Props) {
               const cv = canvasRef.current;
               if (cv) {
                 const ctx2 = cv.getContext("2d");
-                ctx2?.drawImage(bmp, 0, 0);
+                ctx2?.drawImage(bmp, 0, 0, cv.width, cv.height);
               }
               bmp.close();
               frames++;
@@ -242,6 +248,8 @@ export default function VncView({ hostId, onError }: Props) {
     return () => {
       // 只让当前令牌失效，再关当前会话；不要把它当成"远端断开"去报错
       runRef.current++;
+      pressedRef.current.clear();
+      maskRef.current = 0;
       const id = infoRef.current?.id;
       infoRef.current = null;
       if (id) void api.vncClose(id).catch(() => {});
@@ -259,13 +267,43 @@ export default function VncView({ hostId, onError }: Props) {
 
   // ---------------------------------------------------------------- 输入
 
+  const releaseInput = () => {
+    const id = infoRef.current?.id;
+    maskRef.current = 0;
+    if (id) {
+      for (const ks of pressedRef.current) {
+        void api.vncKey(id, ks, false).catch(() => {});
+      }
+      void api.vncPointer(id, 0, 0, 0).catch(() => {});
+    }
+    pressedRef.current.clear();
+  };
+
   const sendKey = (e: KeyboardEvent, down: boolean) => {
     const id = infoRef.current?.id;
     if (!id) return;
     const ks = keysymOf(e);
     if (!ks) return;
+    if (down) pressedRef.current.add(ks);
+    else pressedRef.current.delete(ks);
     void api.vncKey(id, ks, down).catch(() => {});
   };
+
+  useEffect(() => {
+    if (status !== "live") return;
+    const onBlur = () => releaseInput();
+    const onVis = () => {
+      if (document.hidden) releaseInput();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      releaseInput();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   /** 把一段文本按 X11 keysym 逐字符发到远端（输入法提交 / 粘贴长文本） */
   const sendText = (text: string) => {
@@ -290,7 +328,8 @@ export default function VncView({ hostId, onError }: Props) {
     const id = infoRef.current?.id;
     if (!id) return;
     try {
-      const text = await navigator.clipboard.readText();
+      // 走统一封装：Tauri 下优先用后端 arboard 读取，WebView2 的 navigator 常因权限失败
+      const text = await readClipboard();
       if (!text) return;
       await api.vncCutText(id, text);
       setClipNote(t("已发送本地剪贴板"));
@@ -406,13 +445,13 @@ export default function VncView({ hostId, onError }: Props) {
             pushPointer(e);
           }}
           onMouseLeave={() => {
-            // 鼠标离开画面时把按键状态清掉，否则回来会一直"按着"
-            maskRef.current = 0;
-            const id = infoRef.current?.id;
-            if (id) void api.vncPointer(id, 0, 0, 0).catch(() => {});
+            // 鼠标离开画面时把鼠标按键与键盘按键一并抬起，否则回来会一直"按着"
+            releaseInput();
           }}
+          onBlur={() => releaseInput()}
           onContextMenu={(e) => e.preventDefault()}
           onWheel={(e) => {
+            e.preventDefault();
             const id = infoRef.current?.id;
             const p = toRemote(e as unknown as React.MouseEvent);
             if (!id || !p) return;

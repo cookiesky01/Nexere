@@ -57,7 +57,13 @@ function rate(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB/s`;
 }
 
-export default function MetricsBar({ hostId }: { hostId: string }) {
+export default function MetricsBar({
+  hostId,
+  enabled = true,
+}: {
+  hostId: string;
+  enabled?: boolean;
+}) {
   const t = useT();
   const [m, setM] = useState<LiveMetrics | null>(null);
   const [cpu, setCpu] = useState<number[]>([]);
@@ -67,7 +73,14 @@ export default function MetricsBar({ hostId }: { hostId: string }) {
   const timer = useRef<number | null>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     let alive = true;
+    setM(null);
+    setCpu([]);
+    setMem([]);
+    setNet([]);
+    setDead(false);
+    // 用串行 setTimeout 而不是 setInterval：上一次采样没回来时绝不叠加请求
     const tick = async () => {
       try {
         const v = await api.liveMetrics(hostId);
@@ -81,16 +94,18 @@ export default function MetricsBar({ hostId }: { hostId: string }) {
         setNet((a) => [...a, (v.rxBps + v.txBps) / 1024].slice(-POINTS));
       } catch {
         if (alive) setDead(true);
+      } finally {
+        if (alive) timer.current = window.setTimeout(tick, INTERVAL);
       }
     };
     void tick();
-    timer.current = window.setInterval(tick, INTERVAL);
     return () => {
       alive = false;
-      if (timer.current) window.clearInterval(timer.current);
+      if (timer.current) window.clearTimeout(timer.current);
     };
-  }, [hostId]);
+  }, [hostId, enabled]);
 
+  if (!enabled) return null;
   if (dead) {
     return (
       <span className="metrics-bar muted" title={t("指标采集失败，主机可能已断开")}>

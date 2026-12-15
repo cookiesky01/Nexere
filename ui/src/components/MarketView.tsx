@@ -60,13 +60,35 @@ const CATS: [string, string][] = [
 /** 一次安装任务的前端状态 */
 interface Job {
   id: string;
+  hostId: string;
   appId: string;
   log: string;
   running: boolean;
   paused: boolean;
+  canceling?: boolean;
   code?: number;
+  error?: string;
   startedAt: number;
 }
+
+interface OpenedInfo {
+  label?: string;
+  forwardId: string;
+  win?: Window | null;
+}
+
+interface PendingEvent {
+  log: string;
+  done?: { code: number; error?: string };
+}
+
+/**
+ * 已经打开的服务窗口。放在模块级而不是组件内：
+ * 切回终端/切换标签时 MarketView 会卸载，组件内的 Map 会丢失，
+ * 再进市场就找不到已打开的窗口和隧道，导致重复开窗口、关不掉。
+ */
+const OPENED = new Map<string, OpenedInfo>();
+const EMPTY_PROBES: Record<string, MarketProbe> = {};
 
 export default function MarketView({
   hosts,
@@ -79,7 +101,10 @@ export default function MarketView({
   const t = useT();
   const lang = useLang();
   const [apps, setApps] = useState<MarketApp[]>([]);
-  const [probes, setProbes] = useState<Record<string, MarketProbe>>({});
+  const [probesByHost, setProbesByHost] = useState<
+    Record<string, Record<string, MarketProbe>>
+  >({});
+  const [probeErrByHost, setProbeErrByHost] = useState<Record<string, string>>({});
   const [probing, setProbing] = useState(false);
   const [cat, setCat] = useState("all");
   const [q, setQ] = useState("");
@@ -88,11 +113,23 @@ export default function MarketView({
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState<string | null>(null);
   /** 已打开的服务窗口（按 hostId:appId）：停止/关闭时能关掉对应窗口，不残留 */
-  const openedRef = useRef<
-    Map<string, { label?: string; forwardId: string; win?: Window | null }>
-  >(new Map());
-  const [opened, setOpened] = useState<Record<string, { label?: string }>>({});
+  const openedRef = useRef<Map<string, OpenedInfo>>(OPENED);
+  const [opened, setOpened] = useState<Record<string, { label?: string }>>(() => {
+    const o: Record<string, { label?: string }> = {};
+    const prefix = `${hostId ?? ""}:`;
+    for (const [k, v] of OPENED) if (k.startsWith(prefix)) o[k] = { label: v.label };
+    return o;
+  });
   const logRef = useRef<HTMLPreElement>(null);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
+  const probeSeq = useRef(0);
+  const jobIdRef = useRef<string | null>(null);
+  const pendingRef = useRef<Map<string, PendingEvent>>(new Map());
+  const installingRef = useRef(false);
+  const launchingRef = useRef(false);
+  const probes = probesByHost[hostId ?? ""] ?? EMPTY_PROBES;
+  const probeErr = probeErrByHost[hostId ?? ""] ?? "";
   const keyOf = (id: string) => `${hostId ?? ""}:${id}`;
   const forgetWindow = (key: string) => {
     openedRef.current.delete(key);
@@ -114,46 +151,104 @@ export default function MarketView({
     api.marketApps().then(setApps).catch((e) => onError(String(e)));
   }, [onError]);
 
+  // 切主机/卸载时作废在途探测，避免旧主机的慢响应覆盖新主机状态
+  useEffect(() => {
+    probeSeq.current++;
+    setProbing(false);
+  }, [hostId]);
+
   /** 探测当前主机的所有应用：串行跑，别一上来并发 7 条 SSH exec */
   const probeAll = useCallback(async () => {
     if (!hostId) return;
+    const myHost = hostId;
+    const mySeq = ++probeSeq.current;
     setProbing(true);
     const next: Record<string, MarketProbe> = {};
+    let failed = 0;
+    let firstErr = "";
     for (const a of apps) {
+      if (probeSeq.current !== mySeq || hostIdRef.current !== myHost) return;
       try {
-        next[a.id] = await api.marketProbe(hostId, a.id);
-      } catch {
-        /* 单台失败就当没装，不打断其他 */
+        next[a.id] = await api.marketProbe(myHost, a.id);
+      } catch (e: any) {
+        failed++;
+        if (!firstErr) firstErr = String(e?.message ?? e);
       }
     }
-    setProbes(next);
+    if (probeSeq.current !== mySeq || hostIdRef.current !== myHost) return;
+    setProbesByHost((prev) => ({
+      ...prev,
+      [myHost]: { ...(prev[myHost] ?? {}), ...next },
+    }));
+    setProbeErrByHost((prev) => ({
+      ...prev,
+      [myHost]: failed
+        ? failed === apps.length
+          ? t("检测失败：{msg}", { msg: firstErr })
+          : t("部分应用检测失败（{n} 个）：{msg}", { n: failed, msg: firstErr })
+        : "",
+    }));
     setProbing(false);
-  }, [apps, hostId]);
+  }, [apps, hostId, t]);
 
   useEffect(() => {
     if (hostId && apps.length) void probeAll();
   }, [hostId, apps.length, probeAll]);
 
-  // 安装事件：输出、pgid、结束
+  // 安装事件：输出、pgid、结束。事件可能早于 marketInstall 返回，先缓冲再回放
   useEffect(() => {
+    let alive = true;
     const un: (() => void)[] = [];
-    void api.onMarketOutput((jobId, chunk) =>
-      setJob((j) =>
-        j && j.id === jobId ? { ...j, log: (j.log + chunk).slice(-400_000) } : j
-      )
-    ).then((u) => un.push(u));
-    void api.onMarketPid((jobId, pgid) => {
-      // 把远端进程组号交给后端，暂停/取消才有目标
-      void api.marketBindPid(jobId, pgid).catch(() => {});
-    }).then((u) => un.push(u));
-    void api.onMarketDone((jobId, code) => {
-      setJob((j) =>
-        j && j.id === jobId ? { ...j, running: false, paused: false, code } : j
-      );
-      // 装完重新探一次，卡片状态立刻变
-      void probeAll();
-    }).then((u) => un.push(u));
-    return () => un.forEach((f) => f());
+    const add = (p: Promise<() => void>) => {
+      void p.then((u) => {
+        if (alive) un.push(u);
+        else u();
+      });
+    };
+    add(
+      api.onMarketOutput((jobId, chunk) => {
+        if (jobIdRef.current === jobId) {
+          setJob((j) =>
+            j && j.id === jobId ? { ...j, log: (j.log + chunk).slice(-400_000) } : j
+          );
+          return;
+        }
+        if (!jobIdRef.current || installingRef.current) {
+          const b = pendingRef.current.get(jobId) ?? { log: "" };
+          b.log = (b.log + chunk).slice(-400_000);
+          pendingRef.current.set(jobId, b);
+        }
+      })
+    );
+    add(
+      api.onMarketPid((jobId, pgid) => {
+        // 把远端进程组号交给后端，暂停/取消才有目标
+        void api.marketBindPid(jobId, pgid).catch(() => {});
+      })
+    );
+    add(
+      api.onMarketDone((jobId, code, error) => {
+        if (jobIdRef.current === jobId) {
+          setJob((j) =>
+            j && j.id === jobId
+              ? { ...j, running: false, paused: false, canceling: false, code, error }
+              : j
+          );
+          // 装完重新探一次，卡片状态立刻变
+          void probeAll();
+          return;
+        }
+        if (!jobIdRef.current || installingRef.current) {
+          const b = pendingRef.current.get(jobId) ?? { log: "" };
+          b.done = { code, error };
+          pendingRef.current.set(jobId, b);
+        }
+      })
+    );
+    return () => {
+      alive = false;
+      un.forEach((f) => f());
+    };
   }, [probeAll]);
 
   // 日志自动滚到底，但用户往上翻的时候别抢
@@ -184,25 +279,48 @@ export default function MarketView({
 
   const install = async (app: MarketApp) => {
     if (!hostId) return onError(t("先选一台主机"));
+    if (job?.running || installingRef.current)
+      return onError(t("已有安装任务进行中，请等待完成或先取消"));
     setSel(app.id);
+    installingRef.current = true;
+    jobIdRef.current = null;
+    pendingRef.current.clear();
     try {
       const id = await api.marketInstall(hostId, app.id);
-      setJob({ id, appId: app.id, log: "", running: true, paused: false, startedAt: Date.now() });
+      const b = pendingRef.current.get(id);
+      pendingRef.current.clear();
+      jobIdRef.current = id;
+      const host = hostId;
+      setJob({
+        id,
+        hostId: host,
+        appId: app.id,
+        log: b?.log ?? "",
+        running: !b?.done,
+        paused: false,
+        canceling: false,
+        code: b?.done?.code,
+        error: b?.done?.error,
+        startedAt: Date.now(),
+      });
+      if (b?.done) void probeAll();
     } catch (e) {
       onError(String(e));
+    } finally {
+      installingRef.current = false;
     }
   };
 
   const ctl = async (action: "pause" | "resume" | "cancel") => {
-    if (!job || !hostId) return;
+    if (!job) return;
     try {
-      await api.marketJobCtl(hostId, job.id, action);
+      await api.marketJobCtl(job.hostId, job.id, action);
       setJob((j) =>
-        j
+        j && j.id === job.id
           ? {
               ...j,
               paused: action === "pause" ? true : action === "resume" ? false : j.paused,
-              running: action === "cancel" ? false : j.running,
+              canceling: action === "cancel" ? true : j.canceling,
             }
           : j
       );
@@ -213,28 +331,43 @@ export default function MarketView({
 
   const open = async (app: MarketApp) => {
     if (!hostId) return onError(t("先选一台主机"));
+    if (launchingRef.current) return;
     const key = keyOf(app.id);
     const existing = openedRef.current.get(key);
     if (existing) {
       // 窗口还开着：再点「打开」只把已有窗口提到前台，不重复建隧道/窗口
+      let alive = false;
       try {
         if (isTauri && existing.label) {
           const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
           const w = await WebviewWindow.getByLabel(existing.label);
-          await w?.setFocus();
+          if (w) {
+            await w.setFocus();
+            alive = true;
+          }
         } else {
-          existing.win?.focus();
+          if (existing.win && !existing.win.closed) {
+            existing.win.focus();
+            alive = true;
+          }
         }
       } catch {
-        /* 窗口已不在：清掉记录后重新开 */
-        forgetWindow(key);
+        alive = false;
       }
-      if (openedRef.current.has(key)) return;
+      if (alive) return;
+      // 窗口已不在：清掉残留记录并释放旧转发后重新开
+      forgetWindow(key);
+      void api.marketClose(existing.forwardId).catch(() => {});
     }
+    launchingRef.current = true;
     setLaunching(true);
+    let forwardId: string | null = null;
     try {
       const r = await api.marketLaunch(hostId, app.id);
-      const w = await openWindow(r.url, app.name, r.forwardId, () => forgetWindow(key));
+      forwardId = r.forwardId;
+      const w = await openWindow(r.url, app.name, r.forwardId, () => {
+        forgetWindow(key);
+      });
       openedRef.current.set(key, {
         label: w.label,
         forwardId: r.forwardId,
@@ -243,27 +376,38 @@ export default function MarketView({
       setOpened((prev) => ({ ...prev, [key]: { label: w.label } }));
       onHostChange(hostId);
     } catch (e) {
+      if (forwardId) void api.marketClose(forwardId).catch(() => {});
       onError(String(e));
     } finally {
+      launchingRef.current = false;
       setLaunching(false);
     }
   };
 
   /** 关闭服务窗口（服务继续在远端运行） */
-  const closeWindow = async (app: MarketApp) => {
-    const key = keyOf(app.id);
+  const closeOpened = async (key: string) => {
     const info = openedRef.current.get(key);
     if (!info) return;
     try {
       if (isTauri && info.label) {
         const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
         const w = await WebviewWindow.getByLabel(info.label);
-        await w?.close();
+        if (w) await w.close();
       } else {
         info.win?.close();
       }
-      await api.marketClose(info.forwardId).catch(() => {});
-      forgetWindow(key);
+    } catch {
+      /* 窗口可能已被用户关掉，继续释放转发 */
+    }
+    await api.marketClose(info.forwardId).catch(() => {});
+    forgetWindow(key);
+  };
+
+  const closeWindow = async (app: MarketApp) => {
+    const key = keyOf(app.id);
+    if (!openedRef.current.has(key)) return;
+    try {
+      await closeOpened(key);
       onToast?.(t("已关闭「{name}」窗口", { name: app.name }));
     } catch (e) {
       onError(String(e));
@@ -274,28 +418,39 @@ export default function MarketView({
   const stop = async (app: MarketApp) => {
     if (!hostId) return onError(t("先选一台主机"));
     const key = keyOf(app.id);
+    const host = hostId;
     setStopping(app.id);
     try {
-      await api.marketStop(hostId, app.id);
-      // 非 root / systemd 权限不足时停止脚本可能“返回成功但服务仍在跑”，这里以探针复核为准
-      const after = await api.marketProbe(hostId, app.id).catch(() => null);
-      if (after?.running) {
+      await api.marketStop(host, app.id);
+      // 非 root / systemd 权限不足时停止脚本可能“返回成功但服务仍在跑”，这里以探针复核为准；
+      // 进程退出可能稍慢，给几次退避重试，避免过早探针误报失败。
+      let after: MarketProbe | null = null;
+      let lastErr = "";
+      for (let i = 0; i < 6; i++) {
+        try {
+          after = await api.marketProbe(host, app.id);
+          lastErr = "";
+        } catch (e: any) {
+          after = null;
+          lastErr = String(e?.message ?? e);
+        }
+        if (after && !after.running) break;
+        if (after?.running && i < 5) {
+          await new Promise((r) => setTimeout(r, 400));
+        } else if (!after && i >= 1) {
+          break;
+        }
+      }
+      // 后端 market_stop 已回收转发；无论复核结果如何，窗口记录都不能继续指向死隧道
+      await closeOpened(key);
+      await probeAll();
+      if (!after) {
+        throw new Error(t("无法确认服务是否已停止：{msg}", { msg: lastErr || "—" }));
+      }
+      if (after.running) {
         throw new Error(t("停止失败：服务仍在运行，请检查主机权限"));
       }
-      const info = openedRef.current.get(key);
-      if (info) {
-        if (isTauri && info.label) {
-          const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-          const w = await WebviewWindow.getByLabel(info.label);
-          await w?.close();
-        } else {
-          info.win?.close();
-        }
-        await api.marketClose(info.forwardId).catch(() => {});
-        forgetWindow(key);
-      }
       onToast?.(t("已停止「{name}」", { name: app.name }));
-      await probeAll();
     } catch (e) {
       onError(String(e));
     } finally {
@@ -331,6 +486,8 @@ export default function MarketView({
         <select
           className="market-host"
           value={hostId ?? ""}
+          disabled={!!job?.running}
+          title={job?.running ? t("安装任务进行中，暂不能切换主机") : undefined}
           onChange={(e) => onHostChange(e.target.value)}
         >
           {!hostId && <option value="">{t("选择主机")}</option>}
@@ -373,6 +530,13 @@ export default function MarketView({
         </div>
       </div>
 
+      {hostId && probeErr && (
+        <div className="market-probe-err" role="alert">
+          <IconAlert size={12} />
+          <span>{probeErr}</span>
+        </div>
+      )}
+
       <div className="market-body">
         <div className="market-grid">
           {!hostId && (
@@ -384,7 +548,8 @@ export default function MarketView({
           {hostId &&
             filtered.map((a) => {
               const p = probes[a.id];
-              const busy = job?.appId === a.id && job.running;
+              const busy = job?.appId === a.id && job.running && job.hostId === hostId;
+              const anyInstalling = !!job?.running;
               const key = keyOf(a.id);
               const isOpened = !!opened[key];
               return (
@@ -463,6 +628,8 @@ export default function MarketView({
                         ) : (
                           <button
                             className="btn tiny"
+                            disabled={anyInstalling}
+                            title={anyInstalling ? t("有安装任务进行中") : undefined}
                             onClick={(e) => {
                               e.stopPropagation();
                               void install(a);
@@ -567,12 +734,14 @@ export default function MarketView({
                 ) : (
                   <button
                     className="btn primary"
-                    disabled={job?.appId === current.id && job.running}
+                    disabled={!!job?.running}
                     onClick={() => void install(current)}
                   >
                     {job?.appId === current.id && job.running
                       ? t("安装中…")
-                      : t("安装到这台主机")}
+                      : job?.running
+                        ? t("有安装任务进行中")
+                        : t("安装到这台主机")}
                   </button>
                 )}
               </div>
@@ -585,21 +754,27 @@ export default function MarketView({
               </button>
             </div>
 
-            {job?.appId === current.id && (
+            {job?.appId === current.id && job.hostId === hostId && (
               <div className="md-job">
                 <div className="md-job-bar">
-                  <span className={`dot ${job.running ? (job.paused ? "warn" : "live") : "done"}`} />
+                  <span
+                    className={`dot ${job.running ? (job.paused ? "warn" : "live") : "done"}`}
+                  />
                   <span>
                     {!job.running
-                      ? job.code === 0
+                      ? job.code === 0 && !job.error
                         ? t("安装完成")
-                        : t("已结束（退出码 {c}）", { c: job.code ?? 0 })
-                      : job.paused
-                        ? t("已暂停")
-                        : t("安装进行中")}
+                        : job.error
+                          ? t("安装失败：{msg}", { msg: job.error })
+                          : t("已结束（退出码 {c}）", { c: job.code ?? -1 })
+                      : job.canceling
+                        ? t("正在取消…")
+                        : job.paused
+                          ? t("已暂停")
+                          : t("安装进行中")}
                   </span>
                   <div className="spacer" />
-                  {job.running && (
+                  {job.running && !job.canceling && (
                     <>
                       {job.paused ? (
                         <button className="btn tiny" onClick={() => void ctl("resume")}>
@@ -672,12 +847,11 @@ async function openWindow(
     resizable: true,
   });
   w.once("tauri://error", () => {
-    // 建窗口失败（比如权限没给）就退回系统浏览器，功能不能丢
+    // 建窗口失败（比如权限没给）就退回系统浏览器，功能不能丢；
+    // 隧道必须继续保留，否则浏览器立刻打开的是一个死地址。
     void import("@tauri-apps/api/core")
       .then(({ invoke }) => invoke("plugin:opener|open_url", { url, with: null }))
       .catch(() => window.open(url, "_blank"));
-    void api.marketClose(forwardId).catch(() => {});
-    onClosed?.();
   });
   // 关窗不能被 SSH 清理阻塞：先让窗口立即关闭，隧道关闭在后台完成；
   // 否则 SSH 卡住时用户点 X 会一直没反应（历史“应用关不掉”的根因之一）。

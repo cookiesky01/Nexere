@@ -69,6 +69,7 @@ function groupHosts(hosts: Host[]): [string, Host[]][] {
 /** 协议决定行首图标：一眼看出这台是终端、桌面还是文件服务。 */
 function protocolIcon(p: Host["protocol"]) {
   switch (p) {
+    case "rdp":
     case "vnc":
       return <IconDesktop size={14} />;
     case "ftp":
@@ -90,10 +91,29 @@ const PROTO_LABEL: Record<string, string> = {
   sftp: "SFTP 文件",
   ftp: "FTP 文件",
   ftps: "FTPS 文件",
+  rdp: "RDP 桌面",
   vnc: "VNC 桌面",
   telnet: "Telnet",
   serial: "串口",
 };
+
+const DEFAULT_PORTS: Record<string, number> = {
+  ssh: 22,
+  sftp: 22,
+  ftp: 21,
+  ftps: 21,
+  vnc: 5900,
+  rdp: 3389,
+  telnet: 23,
+};
+
+/** 复制/展示用的连接地址：串口只显示设备名，默认端口省略。 */
+function hostAddress(h: Host): string {
+  if (h.protocol === "serial") return h.hostname;
+  const user = h.username ? `${h.username}@` : "";
+  const port = h.port && h.port !== (DEFAULT_PORTS[h.protocol] ?? 0) ? `:${h.port}` : "";
+  return `${user}${h.hostname}${port}`;
+}
 
 export default function Sidebar({
   hosts,
@@ -153,6 +173,25 @@ export default function Sidebar({
     }
   }, [collapsed]);
 
+  // 右键菜单：点外面或按 Esc 关闭
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as Element | null;
+      if (el?.closest(".ctx-menu")) return;
+      setMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(null);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menu]);
+
   const toggleOne = (id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -206,9 +245,7 @@ export default function Sidebar({
   };
 
   const copyAddress = async (hostsToCopy: Host[]) => {
-    const text = hostsToCopy
-      .map((x) => `${x.username}@${x.hostname}:${x.port}`)
-      .join("\n");
+    const text = hostsToCopy.map(hostAddress).join("\n");
     try {
       await copyText(text);
     } catch {
@@ -347,7 +384,7 @@ export default function Sidebar({
                 className={`host-item ${h.id === activeId ? "active" : ""} ${selected.has(h.id) ? "selected" : ""}`}
                 onClick={(e) => onRowClick(h, e)}
                 onContextMenu={(e) => onRowMenu(h, e)}
-                title={`${h.name} · ${h.username}@${h.hostname}:${h.port}`}
+                title={`${h.name} · ${hostAddress(h)}`}
                 aria-pressed={selected.has(h.id) || undefined}
               >
                 {showCheck && (

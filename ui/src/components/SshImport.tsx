@@ -20,6 +20,8 @@ interface Props {
   /** 导入完成后回调，让外层刷新主机列表 */
   onDone: (added: number) => void;
   onClose: () => void;
+  /** 已存在的主机：用于跳过完全重复的条目（同名或同协议同地址同用户同端口） */
+  existing?: Host[];
 }
 
 let uid = 0;
@@ -46,12 +48,24 @@ function toHost(e: SshConfigEntry, jump: Host | null, nameSuffix = ""): Host {
   };
 }
 
-export default function SshImport({ onDone, onClose }: Props) {
+function entryKey(e: Pick<SshConfigEntry, "hostname" | "port" | "username">) {
+  return `${e.hostname.trim().toLowerCase()}:${e.port}:${e.username.trim()}`;
+}
+
+export default function SshImport({ onDone, onClose, existing = [] }: Props) {
   const t = useT();
   const [report, setReport] = useState<SshConfigReport | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const existingNames = useMemo(() => new Set(existing.map((h) => h.name)), [existing]);
+  const existingKeys = useMemo(
+    () => new Set(existing.filter((h) => h.protocol === "ssh").map((h) => entryKey(h))),
+    [existing]
+  );
+  const isDuplicate = (e: SshConfigEntry) =>
+    existingNames.has(e.name) || existingKeys.has(entryKey(e));
 
   useEffect(() => {
     let alive = true;
@@ -60,26 +74,45 @@ export default function SshImport({ onDone, onClose }: Props) {
       .then((r) => {
         if (!alive) return;
         setReport(r);
-        // 默认全选，但已经存在的同名主机不勾（外层没传列表，导入时再跳过）
-        setPicked(new Set(r.hosts.map((h) => h.name)));
+        // 默认勾选不重复的条目
+        const names = new Set(existing.map((h) => h.name));
+        const keys = new Set(
+          existing.filter((h) => h.protocol === "ssh").map((h) => entryKey(h))
+        );
+        setPicked(
+          new Set(
+            r.hosts
+              .filter((h) => !names.has(h.name) && !keys.has(entryKey(h)))
+              .map((h) => h.name)
+          )
+        );
       })
       .catch((e) => alive && setErr(String(e)));
     return () => {
       alive = false;
     };
-  }, []);
+    // 仅在打开导入向导时读取一次解析结果；existing 变化时刷新默认勾选
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [existing]);
 
   const entries = report?.hosts ?? [];
+  const selectable = useMemo(() => entries.filter((e) => !isDuplicate(e)), [entries, existing]);
   const needJump = useMemo(() => {
     const auto: string[] = [];
     for (const e of entries) {
-      if (!picked.has(e.name)) continue;
-      if (e.jumpAlias && !picked.has(e.jumpAlias) && !auto.includes(e.jumpAlias)) {
+      if (!picked.has(e.name) || isDuplicate(e)) continue;
+      if (
+        e.jumpAlias &&
+        !picked.has(e.jumpAlias) &&
+        !existingNames.has(e.jumpAlias) &&
+        !auto.includes(e.jumpAlias)
+      ) {
         auto.push(e.jumpAlias);
       }
     }
     return auto;
-  }, [entries, picked]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entries, picked, existingNames]);
 
   const toggle = (name: string) => {
     setPicked((s) => {
@@ -90,42 +123,58 @@ export default function SshImport({ onDone, onClose }: Props) {
     });
   };
 
-  const allOn = entries.length > 0 && picked.size === entries.length;
+  const allOn = selectable.length > 0 && picked.size === selectable.length;
 
   const doImport = async () => {
     if (!report) return;
     setBusy(true);
     setErr(null);
     try {
-      // 先建好在本次导入范围内的主机原型，供跳板引用
       const byName = new Map<string, Host>();
+      const existingByName = new Map(existing.map((h) => [h.name, h]));
       const queue: Host[] = [];
-
       const build = (e: SshConfigEntry, suffix = ""): Host => toHost(e, null, suffix);
 
       for (const e of entries) {
-        if (!picked.has(e.name)) continue;
+        if (!picked.has(e.name) || isDuplicate(e)) continue;
         const h = build(e);
         byName.set(e.name, h);
         queue.push(h);
       }
 
-      // 补跳板：被引用但没勾选的，自动补一条，名字后加「（跳板）」
-      for (const alias of needJump) {
+      /**
+       * 取跳板主机：优先复用本次勾选的/已有的，否则自动补一条 config 里被引用的跳板。
+       * 递归补链式跳板（A → B → C），同时用 stack 防止别名成环。
+       */
+      const getHost = (alias: string, stack: string[]): Host | null => {
+        if (stack.includes(alias)) return null;
+        const known =
+          byName.get(alias) ??
+          (existingByName.has(alias) ? { ...existingByName.get(alias)! } : null);
+        if (known) {
+          if (!byName.has(alias)) byName.set(alias, known);
+          const e = entries.find((x) => x.name === alias);
+          if (e?.jumpAlias && e.jumpAlias !== alias && !known.jump) {
+            known.jump = getHost(e.jumpAlias, [...stack, alias]);
+          }
+          return known;
+        }
         const e = entries.find((x) => x.name === alias);
-        if (!e) continue;
-        const jh = build(e, t("（跳板）"));
-        byName.set(alias, jh);
-        queue.push(jh);
-      }
+        if (!e) return null;
+        const h = build(e, t("（跳板）"));
+        byName.set(alias, h);
+        queue.push(h);
+        if (e.jumpAlias && e.jumpAlias !== alias) {
+          h.jump = getHost(e.jumpAlias, [...stack, alias]);
+        }
+        return h;
+      };
 
-      // 第二次遍历补上 jump 关系（此时所有跳板都在 byName 里了）
       for (const e of entries) {
-        if (!picked.has(e.name) || !e.jumpAlias) continue;
+        if (!picked.has(e.name) || isDuplicate(e) || !e.jumpAlias) continue;
         const self = byName.get(e.name);
-        const jump = byName.get(e.jumpAlias);
-        // 跳板自己不能再挂跳板，否则会绕成环
-        if (self && jump && jump !== self) self.jump = { ...jump };
+        if (!self || e.jumpAlias === e.name) continue;
+        self.jump = getHost(e.jumpAlias, [e.name]);
       }
 
       for (const h of queue) await api.addHost(h);
@@ -188,7 +237,9 @@ export default function SshImport({ onDone, onClose }: Props) {
                         type="checkbox"
                         checked={allOn}
                         onChange={() =>
-                          setPicked(allOn ? new Set() : new Set(entries.map((h) => h.name)))
+                          setPicked(
+                            allOn ? new Set() : new Set(selectable.map((h) => h.name))
+                          )
                         }
                       />
                       <span>{t("全选")}</span>
@@ -208,14 +259,18 @@ export default function SshImport({ onDone, onClose }: Props) {
                       <span>{t("认证")}</span>
                       <span>{t("跳板")}</span>
                     </div>
-                    {entries.map((e) => (
+                    {entries.map((e) => {
+                      const dup = isDuplicate(e);
+                      return (
                       <label
                         key={e.name}
-                        className={`imp-row ${picked.has(e.name) ? "on" : ""}`}
+                        className={`imp-row ${picked.has(e.name) ? "on" : ""} ${dup ? "dup" : ""}`}
+                        title={dup ? t("已存在同名或相同地址的主机，已跳过") : undefined}
                       >
                         <input
                           type="checkbox"
                           checked={picked.has(e.name)}
+                          disabled={dup}
                           onChange={() => toggle(e.name)}
                         />
                         <span className="imp-name">
@@ -226,6 +281,7 @@ export default function SshImport({ onDone, onClose }: Props) {
                               +{e.aliases.length - 1}
                             </span>
                           )}
+                          {dup && <span className="imp-alias dim"> {t("已存在")}</span>}
                         </span>
                         <span className="mono dim">
                           {e.username ? `${e.username}@` : ""}
@@ -242,7 +298,8 @@ export default function SshImport({ onDone, onClose }: Props) {
                         </span>
                         <span className="dim">{e.jumpAlias ?? e.proxyJump ?? "—"}</span>
                       </label>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}

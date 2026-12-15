@@ -175,7 +175,10 @@ export const api = {
       : invoke<void>("ssh_write", { sessionId, data }),
 
   resize: (sessionId: string, cols: number, rows: number) =>
-    telnetSessions.has(sessionId)
+    // 串口没有终端尺寸概念，不要错误地路由到 ssh_resize
+    serialSessions.has(sessionId)
+      ? Promise.resolve()
+      : telnetSessions.has(sessionId)
       ? invoke<void>("telnet_resize", { sessionId, cols, rows })
       : invoke<void>("ssh_resize", { sessionId, cols, rows }),
 
@@ -603,7 +606,12 @@ export const api = {
   onSystemDrag: (
     cb: (phase: "enter" | "over" | "leave" | "drop", paths: string[]) => void
   ): Promise<Unlisten> => {
-    if (!isTauri) return Promise.resolve(() => {});
+    if (!isTauri) {
+      // 演示模式：用自定义事件模拟“从资源管理器拖入”，便于前端探针验证
+      const onDrop = (e: Event) => cb("drop", ((e as CustomEvent).detail as string[]) ?? []);
+      window.addEventListener("nexere:mock-sysdrop", onDrop);
+      return Promise.resolve(() => window.removeEventListener("nexere:mock-sysdrop", onDrop));
+    }
     return import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
       getCurrentWebview().onDragDropEvent((event) => {
         const p = event.payload;
@@ -1841,7 +1849,7 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
         },
       ] as Bookmark[]);
     case "check_update": {
-      const cur = String(args?.current ?? "0.9.3");
+      const cur = String(args?.current ?? "0.9.4");
       const repo = String(args?.repo ?? "cookiesky01/Nexere");
       return Promise.resolve({
         current: cur,

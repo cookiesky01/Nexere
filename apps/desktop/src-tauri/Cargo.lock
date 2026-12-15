@@ -3706,7 +3706,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexere-desktop"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3749,7 +3749,7 @@ dependencies = [
 
 [[package]]
 name = "nexere-ssh-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "bytes",
  "des 0.8.1",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "nexere-ssh-vault"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",

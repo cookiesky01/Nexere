@@ -191,6 +191,9 @@ pub async fn inspect_start(
 
             let mut items = Vec::with_capacity(host_ids.len());
             for hid in &host_ids {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 let started = std::time::Instant::now();
                 // 主机名单独取：连接失败时前端也要知道是哪台机器
                 let name = {
@@ -200,7 +203,10 @@ pub async fn inspect_start(
                 let res = async {
                     let st = app.state::<AppState>();
                     let client = ensure_client(&st, hid).await?;
-                    let out = client.exec(&command).await.map_err(to_msg)?;
+                    let out = client
+                        .exec_timeout(&command, Duration::from_secs(60))
+                        .await
+                        .map_err(to_msg)?;
                     Ok::<_, String>((
                         out.stdout_lossy(),
                         out.stderr_lossy(),
@@ -233,6 +239,10 @@ pub async fn inspect_start(
                         error: Some(e),
                     },
                 });
+            }
+            // 停止后不再发布在途这一轮的结果，避免前端新任务收到旧数据
+            if cancel.load(Ordering::Relaxed) {
+                break;
             }
 
             let run = InspectRun {
@@ -276,8 +286,10 @@ pub async fn inspect_start(
 #[tauri::command]
 pub fn inspect_stop(app: AppHandle, job_id: String) -> Result<(), String> {
     let st = inspect_state(&app);
-    let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(flag) = jobs.remove(&job_id) {
+    let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    // 只置取消标志，等任务自己在出入口摘除句柄：前端据此等到旧轮真正结束，
+    // 不会在新任务启动后收到旧任务迟到的巡检结果。
+    if let Some(flag) = jobs.get(&job_id) {
         flag.store(true, Ordering::Relaxed);
     }
     drop(jobs);
@@ -354,7 +366,10 @@ pub async fn log_aggregate(
             let res = async {
                 let st = app2.state::<AppState>();
                 let client = ensure_client(&st, &hid).await?;
-                let out = client.exec(&cmd2).await.map_err(to_msg)?;
+                let out = client
+                    .exec_timeout(&cmd2, Duration::from_secs(20))
+                    .await
+                    .map_err(to_msg)?;
                 if !out.success() {
                     let err = out.stderr_lossy();
                     return Err(if err.trim().is_empty() {
@@ -381,8 +396,14 @@ pub async fn log_aggregate(
 
     let mut out = Vec::new();
     while let Some(r) = set.join_next().await {
-        if let Ok(chunk) = r {
-            out.push(chunk);
+        match r {
+            Ok(chunk) => out.push(chunk),
+            Err(e) => out.push(LogChunk {
+                host_id: String::new(),
+                name: "?".into(),
+                ok: false,
+                text: format!("日志读取任务异常中止：{e}"),
+            }),
         }
     }
     // 按主机名排序，前端展示顺序稳定，不会每刷一次换一个样

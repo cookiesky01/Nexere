@@ -83,6 +83,8 @@ interface Props {
   hostName?: string;
   /** 是否拦截危险命令，由设置面板控制 */
   confirmDanger?: boolean;
+  /** 会话协议：只有 SSH 终端显示系统指标，telnet/serial 不显示 */
+  protocol?: string;
   fontSize: number;
   theme: Settings["theme"];
   onExit: (reason: string) => void;
@@ -179,6 +181,7 @@ export default function TerminalView({
   hostId,
   hostName,
   confirmDanger,
+  protocol,
   fontSize,
   theme,
   onExit,
@@ -196,6 +199,8 @@ export default function TerminalView({
   const lineRef = useRef("");
   /** 上一次被拦截的命令；再按一次回车即视为确认 */
   const pendingRef = useRef<string | null>(null);
+  /** 被拦截的整段直接写入（粘贴/片段/AI 填入），确认后原样发送 */
+  const dangerPayloadRef = useRef<string | null>(null);
   const confirmRef = useRef(confirmDanger ?? false);
   confirmRef.current = confirmDanger ?? false;
   const [danger, setDanger] = useState<{ line: string; why: string } | null>(null);
@@ -249,9 +254,50 @@ export default function TerminalView({
     setSize({ cols: term.cols, rows: term.rows });
   }, []);
 
+  /** 用与残留输入相同的方式同步本地输入行，覆盖粘贴/AI/片段 */
+  const trackInput = (d: string) => {
+    for (const ch of d) {
+      if (ch === "\r" || ch === "\n") {
+        lineRef.current = "";
+        pendingRef.current = null;
+      } else if (ch === "\x7f" || ch === "\b") {
+        lineRef.current = lineRef.current.slice(0, -1);
+      } else if (ch === "\x15" || ch === "\x03") {
+        lineRef.current = "";
+      } else if (ch >= " " && ch !== "\x7f") {
+        lineRef.current = (lineRef.current + ch).slice(-1024);
+      }
+    }
+  };
+
+  const blockDanger = (line: string, why: string, payload: string | null) => {
+    pendingRef.current = line;
+    dangerPayloadRef.current = payload;
+    setDanger({ line: line.trim(), why });
+    void api.auditAppend(
+      "danger",
+      hostId ?? "",
+      hostName ?? "",
+      t("拦截危险命令（{why}）：{cmd}", { why: t(why), cmd: line.trim() }),
+      false
+    );
+  };
+
+  const checkTextForDanger = (text: string): { line: string; why: string } | null => {
+    if (!confirmRef.current) return null;
+    const parts = (lineRef.current + text).split(/\r\n|\r|\n/);
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line) continue;
+      const hit = DANGER_PATTERNS.find((p) => p.re.test(line));
+      if (hit) return { line, why: hit.why };
+    }
+    return null;
+  };
+
   useEffect(() => {
     if (!ref.current) return;
-
+    let disposed = false;
     const term = new Terminal({
       fontFamily: FONT_STACK,
       fontSize: localFont,
@@ -315,7 +361,7 @@ export default function TerminalView({
       try {
         fit.fit();
         syncSize();
-        api.resize(sessionId, term.cols, term.rows);
+        if (!disposed) api.resize(sessionId, term.cols, term.rows).catch(() => {});
         syncScroll();
       } catch {
         /* 容器还没布局好，忽略 */
@@ -331,20 +377,13 @@ export default function TerminalView({
           if (pendingRef.current === line) {
             // 第二次回车：用户确认过了
             pendingRef.current = null;
+            dangerPayloadRef.current = null;
             lineRef.current = "";
             setDanger(null);
             api.write(sessionId, "\r").catch(() => {});
             return;
           }
-          pendingRef.current = line;
-          setDanger({ line: line.trim(), why: hit.why });
-          void api.auditAppend(
-            "danger",
-            hostId ?? "",
-            hostName ?? "",
-            t("拦截危险命令（{why}）：{cmd}", { why: t(hit.why), cmd: line.trim() }),
-            false
-          );
+          blockDanger(line, hit.why, null);
           return;
         }
       }
@@ -399,11 +438,17 @@ export default function TerminalView({
     // 先把事件订阅上，再补拉订阅之前的输出；
     // 顺序反过来的话中间那段会既不在事件里也不在 backlog 里
     api.onData(sessionId, (chunk) => {
+      if (disposed) return;
       // OSC 7：shell 上报当前工作目录（iTerm2 / 现代 bash 都会发）
       const osc = /\x1b\]7;file:\/\/[^/\x07\x1b]*([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
       let om: RegExpExecArray | null;
       while ((om = osc.exec(chunk))) {
-        const p = decodeURIComponent(om[1] || "/");
+        let p = om[1] || "/";
+        try {
+          p = decodeURIComponent(p);
+        } catch {
+          /* 非法百分号编码：保留原文，不打断终端输出 */
+        }
         if (p) {
           window.dispatchEvent(
             new CustomEvent("nexere:cwd", { detail: { hostId, path: p } })
@@ -415,22 +460,37 @@ export default function TerminalView({
       const rec = recRef.current;
       if (rec) rec.rows.push({ t: (performance.now() - rec.start) / 1000, d: chunk });
     }).then((un) => {
+      if (disposed) {
+        un();
+        return;
+      }
       unData = un;
       void api
         .shellBacklog(sessionId)
         .then((early) => {
-          if (early) term.write(early);
+          if (!disposed && early) term.write(early);
         })
         .catch(() => {});
     });
-    api.onExit(sessionId, (reason) => onExitRef.current(reason || t("连接已断开"))).then(
-      (un) => (unExit = un)
-    );
-    api.onZmodem(sessionId, (e) => {
-      setZev(e);
-      if (e.kind === "done") setTimeout(() => setZev(null), 9000);
-      if (e.kind === "error") setTimeout(() => setZev(null), 12000);
-    }).then((un) => (unZmodem = un));
+    api
+      .onExit(sessionId, (reason) =>
+        onExitRef.current(typeof reason === "string" && reason ? reason : t("连接已断开"))
+      )
+      .then((un) => {
+        if (disposed) un();
+        else unExit = un;
+      });
+    api
+      .onZmodem(sessionId, (e) => {
+        if (disposed) return;
+        setZev(e);
+        if (e.kind === "done") setTimeout(() => setZev(null), 9000);
+        if (e.kind === "error") setTimeout(() => setZev(null), 12000);
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unZmodem = un;
+      });
 
     const ro = new ResizeObserver(() => {
       const { cols, rows } = term;
@@ -448,6 +508,7 @@ export default function TerminalView({
     ro.observe(ref.current);
 
     return () => {
+      disposed = true;
       ro.disconnect();
       viewport()?.removeEventListener("scroll", onViewportScroll);
       writeDisp.dispose();
@@ -464,6 +525,11 @@ export default function TerminalView({
     // onExit 走 ref，切标签/父组件重渲染不会重建终端。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // 设置里的字号变化时，终端也跟随（用户仍可用 A-/A+ 临时微调）
+  useEffect(() => {
+    setLocalFont(fontSize);
+  }, [fontSize]);
 
   // 字号变化：改 options 后必须重新 fit，否则列数不对
   useEffect(() => {
@@ -516,6 +582,13 @@ export default function TerminalView({
         termRef.current?.focus();
         return;
       }
+      const hit = checkTextForDanger(text);
+      if (hit) {
+        blockDanger(hit.line, hit.why, text);
+        termRef.current?.focus();
+        return;
+      }
+      trackInput(text);
       await api.write(sessionId, text);
       setFlash("paste");
       setTimeout(() => setFlash(null), 1100);
@@ -592,6 +665,18 @@ export default function TerminalView({
   // ---------------------------------------------------------------- 片段
 
   const sendSnippet = (cmd: string) => {
+    const full = lineRef.current + cmd;
+    const hit = confirmRef.current
+      ? DANGER_PATTERNS.find((p) => p.re.test(full.trim()))
+      : undefined;
+    if (hit) {
+      // 片段带回车直接执行，必须先拦下整段，确认后原样发送
+      blockDanger(full, hit.why, cmd + "\r");
+      setSnipOpen(false);
+      termRef.current?.focus();
+      return;
+    }
+    lineRef.current = "";
     api.write(sessionId, cmd + "\r").catch(() => {});
     setSnipOpen(false);
     termRef.current?.focus();
@@ -729,7 +814,9 @@ export default function TerminalView({
         <span className="term-dims mono">
           {size.cols}×{size.rows}
         </span>
-        {hostId && <MetricsBar hostId={hostId} />}
+        {hostId && (!protocol || protocol === "ssh") && (
+          <MetricsBar hostId={hostId} enabled={!protocol || protocol === "ssh"} />
+        )}
         {serialBaud !== undefined && onSerialBaud && (
           <select
             className="term-baud mono"
@@ -852,6 +939,7 @@ export default function TerminalView({
               api.write(sessionId, "\x15").catch(() => {});
               lineRef.current = "";
               pendingRef.current = null;
+              dangerPayloadRef.current = null;
               setDanger(null);
             }}
           >
@@ -860,9 +948,17 @@ export default function TerminalView({
           <button
             className="btn small primary"
             onClick={() => {
-              api.write(sessionId, "\r").catch(() => {});
+              const payload = dangerPayloadRef.current;
+              if (payload) {
+                // 粘贴/片段被整段拦下时，确认后原样发送；末尾没有换行就补一个回车
+                const data = /[\r\n]$/.test(payload) ? payload : payload + "\r";
+                api.write(sessionId, data).catch(() => {});
+              } else {
+                api.write(sessionId, "\r").catch(() => {});
+              }
               lineRef.current = "";
               pendingRef.current = null;
+              dangerPayloadRef.current = null;
               setDanger(null);
             }}
           >
@@ -972,6 +1068,7 @@ export default function TerminalView({
                 className="btn small"
                 onClick={() => {
                   // 只填进终端，不回车：执行与否由用户按回车决定
+                  trackInput(aiOut);
                   api.write(sessionId, aiOut).catch(() => {});
                   setAiOpen(false);
                 }}

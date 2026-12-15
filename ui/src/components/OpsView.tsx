@@ -87,23 +87,43 @@ function BatchPanel({
   const [job, setJob] = useState<string | null>(null);
   const [items, setItems] = useState<Record<string, BatchItem>>({});
   const [done, setDone] = useState<BatchDone | null>(null);
+  const [targets, setTargets] = useState<string[]>([]);
+  const [canceling, setCanceling] = useState(false);
   const [filter, setFilter] = useState("");
   const [err, setErr] = useState("");
   const jobRef = useRef<string | null>(null);
   jobRef.current = job;
+  const startingRef = useRef(false);
+  const pendingItems = useRef<Map<string, BatchItem[]>>(new Map());
+  const pendingDone = useRef<Map<string, BatchDone>>(new Map());
 
   useEffect(() => {
     let alive = true;
     let un1: (() => void) | undefined;
     let un2: (() => void) | undefined;
     api.onBatchProgress((item) => {
-      if (!alive || item.jobId !== jobRef.current) return;
-      setItems((prev) => ({ ...prev, [item.hostId]: item }));
+      if (!alive) return;
+      if (item.jobId === jobRef.current) {
+        setItems((prev) => ({ ...prev, [item.hostId]: item }));
+        return;
+      }
+      // 事件可能早于 batchExec 返回，先按 jobId 缓冲，拿到 id 后回放
+      if (startingRef.current && !jobRef.current) {
+        const list = pendingItems.current.get(item.jobId) ?? [];
+        list.push(item);
+        pendingItems.current.set(item.jobId, list);
+      }
     }).then((u) => (un1 = u));
     api.onBatchDone((d) => {
-      if (!alive || d.jobId !== jobRef.current) return;
-      setDone(d);
-      setJob(null);
+      if (!alive) return;
+      if (d.jobId === jobRef.current) {
+        setDone(d);
+        setJob(null);
+        return;
+      }
+      if (startingRef.current && !jobRef.current) {
+        pendingDone.current.set(d.jobId, d);
+      }
     }).then((u) => (un2 = u));
     return () => {
       alive = false;
@@ -131,23 +151,55 @@ function BatchPanel({
     });
 
   const run = async () => {
+    if (job || startingRef.current) return;
     if (sel.size === 0) {
       setErr(t("请至少选择一台主机"));
       return;
     }
+    const ids = [...sel];
+    startingRef.current = true;
     try {
       setErr("");
       setItems({});
       setDone(null);
-      const id = await api.batchExec([...sel], cmd, conc);
-      setJob(id);
+      setTargets(ids);
+      const id = await api.batchExec(ids, cmd, conc);
+      jobRef.current = id;
+      const buffered: Record<string, BatchItem> = {};
+      for (const it of pendingItems.current.get(id) ?? []) buffered[it.hostId] = it;
+      const finished = pendingDone.current.get(id);
+      pendingItems.current.clear();
+      pendingDone.current.clear();
+      setItems(buffered);
+      if (finished) {
+        setDone(finished);
+        jobRef.current = null;
+        setJob(null);
+      } else {
+        setJob(id);
+      }
     } catch (e: any) {
       setErr(String(e?.message ?? e));
+    } finally {
+      startingRef.current = false;
+    }
+  };
+
+  const cancel = async () => {
+    if (!job) return;
+    setCanceling(true);
+    try {
+      await api.batchCancel(job);
+    } catch (e: any) {
+      setErr(String(e?.message ?? e));
+    } finally {
+      setCanceling(false);
     }
   };
 
   const results = Object.values(items);
   const running = job !== null;
+  const rowIds = targets.length ? targets : [...sel];
 
   return (
     <div className="ops-split">
@@ -217,15 +269,15 @@ function BatchPanel({
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
               e.preventDefault();
-              run();
+              if (!running) void run();
             }
           }}
         />
 
         <div className="ops-runbar">
           {running ? (
-            <button className="btn danger" onClick={() => api.batchCancel(job!).catch(() => {})}>
-              {t("取消")}
+            <button className="btn danger" disabled={canceling} onClick={() => void cancel()}>
+              {canceling ? t("正在取消…") : t("取消")}
             </button>
           ) : (
             <button className="btn primary" onClick={run}>
@@ -242,7 +294,7 @@ function BatchPanel({
           )}
           {running && (
             <span className="ops-summary">
-              {t("进行中")} {results.length}/{sel.size}
+              {t("进行中")} {results.length}/{targets.length}
             </span>
           )}
         </div>
@@ -254,7 +306,7 @@ function BatchPanel({
         )}
 
         <div className="ops-results">
-          {sel.size === 0 && results.length === 0 && (
+          {rowIds.length === 0 && results.length === 0 && (
             <div className="ops-empty big">
               <IconTerminal size={28} />
               <p>{t("选择目标主机并输入命令，回车执行")}</p>
@@ -263,7 +315,7 @@ function BatchPanel({
               </p>
             </div>
           )}
-          {[...sel].map((hid) => {
+          {rowIds.map((hid) => {
             const h = hosts.find((x) => x.id === hid);
             const it = items[hid];
             return (
@@ -278,6 +330,9 @@ function BatchPanel({
                     </span>
                   )}
                   {!it && running && <span className="ops-meta pulse">{t("执行中…")}</span>}
+                  {!it && !running && targets.length > 0 && (
+                    <span className="ops-meta">{t("未执行")}</span>
+                  )}
                 </div>
                 {it?.error && <pre className="ops-out err">{it.error}</pre>}
                 {it?.stdout && <pre className="ops-out">{it.stdout}</pre>}
@@ -340,7 +395,7 @@ function Gauge({
   );
 }
 
-function MonitorPanel({ hosts }: { hosts: Host[] }) {
+function MonitorPanel({ hosts, active = true }: { hosts: Host[]; active?: boolean }) {
   const t = useT();
   const [hostId, setHostId] = useState(hosts[0]?.id ?? "");
   const [m, setM] = useState<Metrics | null>(null);
@@ -349,6 +404,7 @@ function MonitorPanel({ hosts }: { hosts: Host[] }) {
   const [cpuHist, setCpuHist] = useState<number[]>([]);
   const [memHist, setMemHist] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
+  const seq = useRef(0);
 
   useEffect(() => {
     if (!hostId && hosts[0]) setHostId(hosts[0].id);
@@ -356,9 +412,11 @@ function MonitorPanel({ hosts }: { hosts: Host[] }) {
 
   const pull = useCallback(async () => {
     if (!hostId) return;
+    const mySeq = ++seq.current;
     setLoading(true);
     try {
       const r = await api.sysMetrics(hostId);
+      if (seq.current !== mySeq) return;
       setM(r);
       setErr(r.raw && r.os !== "Linux" ? r.raw : "");
       if (r.os === "Linux") {
@@ -366,24 +424,32 @@ function MonitorPanel({ hosts }: { hosts: Host[] }) {
         setMemHist((h) => [...h.slice(-59), pct(r.memUsedKb, r.memTotalKb)]);
       }
     } catch (e: any) {
+      if (seq.current !== mySeq) return;
       setErr(String(e?.message ?? e));
     } finally {
-      setLoading(false);
+      if (seq.current === mySeq) setLoading(false);
     }
   }, [hostId]);
 
   useEffect(() => {
+    seq.current++;
     setM(null);
     setCpuHist([]);
     setMemHist([]);
-    pull();
-  }, [hostId]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      seq.current++;
+    };
+  }, [hostId]);
 
   useEffect(() => {
-    if (!live) return;
+    if (active) void pull();
+  }, [active, pull]);
+
+  useEffect(() => {
+    if (!live || !active) return;
     const timer = setInterval(pull, 3000);
     return () => clearInterval(timer);
-  }, [live, pull]);
+  }, [live, pull, active]);
 
   if (hosts.length === 0)
     return <div className="ops-empty big">{t("还没有主机，先在左侧新增一台")}</div>;
@@ -557,12 +623,18 @@ function TunnelPanel({ hosts, onToast }: { hosts: Host[]; onToast: (m: string) =
 
   const create = async () => {
     if (!hostId) return onToast(t("先选一台主机"));
-    if (bindPort < 1024 || bindPort > 65535) return onToast(t("本地端口要在 1024–65535 之间"));
+    if (!Number.isInteger(bindPort) || bindPort < 1024 || bindPort > 65535)
+      return onToast(t("本地端口要在 1024–65535 之间"));
+    const th = targetHost.trim();
+    if (!th) return onToast(t("请填写远端地址"));
+    if (/\s/.test(th)) return onToast(t("远端地址不能包含空格"));
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535)
+      return onToast(t("远端端口要在 1–65535 之间"));
     setBusy(true);
     try {
-      const info = await api.tunnelStart(hostId, bindPort, targetHost, targetPort, auto);
+      const info = await api.tunnelStart(hostId, bindPort, th, targetPort, auto);
       if (auto) {
-        const cfg: AutoTunnel = { hostId, bindPort, targetHost, targetPort };
+        const cfg: AutoTunnel = { hostId, bindPort, targetHost: th, targetPort };
         saveAuto([...loadAuto().filter((a) => a.bindPort !== bindPort), cfg]);
       }
       onToast(t("隧道已建立：{bind} → {target}", { bind: info.bind, target: info.target }));
@@ -575,7 +647,12 @@ function TunnelPanel({ hosts, onToast }: { hosts: Host[]; onToast: (m: string) =
   };
 
   const stop = async (id: string) => {
-    await api.tunnelStop(id).catch(() => {});
+    try {
+      await api.tunnelStop(id);
+    } catch (e: any) {
+      onToast(String(e?.message ?? e));
+      return;
+    }
     const cur = list.find((x) => x.id === id);
     if (cur?.auto) saveAuto(loadAuto().filter((a) => a.bindPort !== Number(cur.bind.split(":")[1])));
     refresh();
@@ -863,13 +940,22 @@ export default function OpsView({ hosts, seedHosts, onToast, onBack }: Props) {
       </div>
 
       <div className="ops-body">
-        {tab === "batch" && (
+        {/* 所有面板保持挂载、仅隐藏非当前页：批量/巡检/日志切标签不丢运行状态与结果 */}
+        <div style={{ display: tab === "batch" ? "contents" : "none" }}>
           <BatchPanel hosts={hosts} initialSelected={seedHosts} />
-        )}
-        {tab === "monitor" && <MonitorPanel hosts={hosts} />}
-        {tab === "tunnels" && <TunnelPanel hosts={hosts} onToast={onToast} />}
-        {tab === "inspect" && <InspectPanel hosts={hosts} />}
-        {tab === "logs" && <LogPanel hosts={hosts} />}
+        </div>
+        <div style={{ display: tab === "monitor" ? "contents" : "none" }}>
+          <MonitorPanel hosts={hosts} active={tab === "monitor"} />
+        </div>
+        <div style={{ display: tab === "tunnels" ? "contents" : "none" }}>
+          <TunnelPanel hosts={hosts} onToast={onToast} />
+        </div>
+        <div style={{ display: tab === "inspect" ? "contents" : "none" }}>
+          <InspectPanel hosts={hosts} />
+        </div>
+        <div style={{ display: tab === "logs" ? "contents" : "none" }}>
+          <LogPanel hosts={hosts} />
+        </div>
       </div>
     </div>
   );

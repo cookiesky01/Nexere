@@ -217,7 +217,7 @@ export default function HostDialog({ initial, groups, hosts, onClose, onSaved }:
                   className={form.protocol === p.id ? "active" : ""}
                   onClick={() => switchProtocol(p.id)}
                 >
-                  {p.label}
+                  {t(p.label)}
                 </button>
               ))}
             </div>

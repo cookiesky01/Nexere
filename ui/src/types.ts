@@ -128,6 +128,8 @@ export type TransferDirection = "upload" | "download";
 
 export interface TransferTask {
   id: string;
+  /** 所属主机：并发传输时按主机 + 方向匹配进度事件 */
+  hostId?: string;
   name: string;
   direction: TransferDirection;
   /** 0 ~ 1；未知总量时为 null（显示不确定进度） */

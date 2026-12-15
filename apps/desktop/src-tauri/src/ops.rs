@@ -198,7 +198,10 @@ pub async fn batch_exec(
                 let res = async {
                     let st = app2.state::<AppState>();
                     let client = ensure_client(&st, &hid).await?;
-                    let out = client.exec(&cmd).await.map_err(to_msg)?;
+                    let out = client
+                        .exec_timeout(&cmd, std::time::Duration::from_secs(300))
+                        .await
+                        .map_err(to_msg)?;
                     Ok::<(String, String, Option<i32>, bool), String>((
                         out.stdout_lossy(),
                         out.stderr_lossy(),
@@ -553,6 +556,16 @@ pub async fn tunnel_start(
     if bind_port == 0 {
         return Err("请指定本地端口（1024–65535）".into());
     }
+    let target_host = target_host.trim().to_string();
+    if target_host.is_empty() {
+        return Err("请填写远端地址".into());
+    }
+    if target_host.chars().any(|c| c.is_whitespace()) {
+        return Err("远端地址不能包含空格".into());
+    }
+    if target_port == 0 {
+        return Err("请指定远端端口（1–65535）".into());
+    }
 
     let (client, host_name) = {
         let st = app.state::<AppState>();
@@ -837,12 +850,43 @@ pub async fn ssh_push_key(
 
 // ------------------------------------------------------------------ 配置备份
 
+/// 把界面里填的本地路径展开成真实路径：支持 `~`/`~/`/`~\`，其余原样。
+///
+/// `std::fs::copy` 不经过 shell，`~/nexere-backup.nxr` 会被当成字面量目录；
+/// 这里统一展开，并对空路径/目录给出可读提示。
+fn expand_local_path(p: &str) -> Result<std::path::PathBuf, String> {
+    let p = p.trim();
+    if p.is_empty() {
+        return Err("请填写文件路径".into());
+    }
+    if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
+        let home = nexere_core::home_dir()
+            .or_else(|| home_dir().ok())
+            .ok_or_else(|| "找不到用户主目录".to_string())?;
+        return Ok(if p == "~" {
+            home
+        } else {
+            home.join(&p[2..])
+        });
+    }
+    Ok(std::path::PathBuf::from(p))
+}
+
 /// 导出凭据库文件（本身就是 Argon2id + AES-256-GCM 加密的，不需要再包一层）。
 #[tauri::command]
 pub async fn vault_export(dest: String) -> Result<u64, String> {
     let src = Vault::default_path();
     if !src.exists() {
         return Err("还没有凭据库文件可导出".into());
+    }
+    let dest = expand_local_path(&dest)?;
+    if dest.is_dir() {
+        return Err("导出路径是一个目录，请填写完整的文件名".into());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
     }
     let n = std::fs::copy(&src, &dest).map_err(|e| format!("导出失败：{e}"))?;
     Ok(n)
@@ -866,6 +910,18 @@ pub async fn vault_import(
     let dst = Vault::default_path();
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let src = expand_local_path(&src)?;
+    if src.is_dir() {
+        return Err("请选择备份文件，而不是目录".into());
+    }
+    if !src.is_file() {
+        return Err("备份文件不存在，请检查路径".into());
+    }
+    if let (Ok(a), Ok(b)) = (src.canonicalize(), dst.canonicalize()) {
+        if a == b {
+            return Err("不能导入当前正在使用的凭据库".into());
+        }
     }
     let mut backup = String::new();
     if dst.exists() {
@@ -1007,5 +1063,18 @@ __K_PROC__
         // 注释里的类型 token 不能被误当成密钥
         let only_comment = "# ssh-ed25519 AAAAFAKE not-a-key\n";
         assert!(!authorized_keys_has(only_comment, "AAAAFAKE"));
+    }
+
+    #[test]
+    fn expand_local_path_expands_tilde_and_rejects_empty() {
+        assert!(expand_local_path("   ").is_err());
+        let home = expand_local_path("~").expect("home should resolve");
+        assert!(home.is_absolute(), "~ 应展开为绝对路径");
+        let nested = expand_local_path("~/nexere-backup.nxr").expect("nested tilde should resolve");
+        assert_eq!(nested, home.join("nexere-backup.nxr"));
+        let win_style = expand_local_path("~\\nexere-backup.nxr").expect("windows tilde should resolve");
+        assert_eq!(win_style, home.join("nexere-backup.nxr"));
+        let custom = expand_local_path(" C:\\backup\\nexere.nxr ").expect("plain path");
+        assert_eq!(custom, std::path::PathBuf::from("C:\\backup\\nexere.nxr"));
     }
 }

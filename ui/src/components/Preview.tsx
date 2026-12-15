@@ -88,12 +88,28 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
+  // 预览面板被收起/卸载时清掉脏标记，否则父组件会一直认为还有未保存草稿
+  useEffect(() => {
+    return () => onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  const confirmDiscard = useCallback(() => {
+    if (!dirty) return true;
+    return window.confirm(t("放弃未保存的修改？"));
+  }, [dirty, t]);
+
   const load = useCallback(
     async (e: RemoteEntry) => {
       const my = ++reqId.current;
       setLoading(true);
       setRendered(false);
       setZoom(null);
+      // 切换/刷新文件时先清掉旧内容，避免加载期间复制或编辑到上一个文件的数据
+      setData(null);
+      setMediaUrl(null);
+      setDraft("");
+      setDirty(false);
+      setEditing(false);
       try {
         const d =
           side === "local"
@@ -170,7 +186,7 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
   const hlRef = useRef<HTMLPreElement>(null);
 
   const save = useCallback(async () => {
-    if (!entry || !dirty) return;
+    if (!entry || !dirty || loading || !data) return;
     try {
       if (side === "local") await api.localSaveText(entry.path, draft);
       else await api.remoteSaveText(hostId, entry.path, draft);
@@ -181,17 +197,19 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
     } catch (e) {
       onError(String(e));
     }
-  }, [entry, dirty, side, draft, hostId, onSaved, onError]);
+  }, [entry, dirty, loading, data, side, draft, hostId, onSaved, onError]);
 
-  // Ctrl+S 存盘、Esc 退出编辑
+  // Ctrl+S 存盘、Esc 退出编辑；弹窗打开时不要劫持按键
   useEffect(() => {
     if (!editing) return;
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(".modal-mask")) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void save();
       } else if (e.key === "Escape") {
         e.preventDefault();
+        if (!confirmDiscard()) return;
         setEditing(false);
         setDraft(data?.text ?? "");
         setDirty(false);
@@ -199,7 +217,7 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editing, save, data]);
+  }, [editing, save, data, confirmDiscard]);
 
   const copyAll = async () => {
     try {
@@ -319,7 +337,7 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
             className={`icon-btn tiny ${editing ? "on" : ""}`}
             title={editing ? t("退出编辑") : t("编辑（保存写回{s}）", { s: side === "local" ? t("本机") : t("远端") })}
             onClick={() => {
-              if (editing && dirty && !window.confirm(t("放弃未保存的修改？"))) return;
+              if (editing && !confirmDiscard()) return;
               setEditing(!editing);
               if (editing) setDraft(data.text ?? "");
               setDirty(false);
@@ -328,7 +346,13 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
             <IconPencil size={13} />
           </button>
         )}
-        <button className="icon-btn tiny" title={t("重新读取")} onClick={() => load(entry)}>
+        <button
+          className="icon-btn tiny"
+          title={t("重新读取")}
+          onClick={() => {
+            if (confirmDiscard()) void load(entry);
+          }}
+        >
           <IconRefresh size={13} />
         </button>
       </div>
@@ -450,6 +474,7 @@ export default function Preview({ hostId, side, entry, onError, onSaved, onDirty
             <button
               className="btn"
               onClick={() => {
+                if (!confirmDiscard()) return;
                 setDraft(data.text ?? "");
                 setDirty(false);
                 setEditing(false);

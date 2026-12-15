@@ -100,6 +100,7 @@ export default function App() {
   const [hasVault, setHasVault] = useState(true);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const lastActive = useRef(Date.now());
 
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [hostDialog, setHostDialog] = useState<{ host?: Host } | null>(null);
@@ -155,6 +156,20 @@ export default function App() {
       inline: "nearest",
     });
   }, [activeKey, tabs.length, marketOpen, opsOpen]);
+
+  // 外部文件拖入交给 Tauri 原生事件 / 文件面板处理；拦掉 WebView 默认的文件导航，
+  // 避免松手后页面被本地文件路径替换、界面状态回到初始目录。
+  useEffect(() => {
+    const guard = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+    };
+    window.addEventListener("dragover", guard);
+    window.addEventListener("drop", guard);
+    return () => {
+      window.removeEventListener("dragover", guard);
+      window.removeEventListener("drop", guard);
+    };
+  }, []);
 
   // ---------------------------------------------------------------- 偏好
 
@@ -247,7 +262,6 @@ export default function App() {
     setNeedUnlock(true);
   }, [applyTabs, applySplits]);
 
-  const lastActive = useRef(Date.now());
   useEffect(() => {
     if (needUnlock || !settings.autoLockMinutes) return;
     const bump = () => (lastActive.current = Date.now());
@@ -284,6 +298,7 @@ export default function App() {
       if (hasVault) await api.unlock(password);
       else await api.createVault(password);
       setPassword("");
+      lastActive.current = Date.now();
       setNeedUnlock(false);
       // 解锁后把标记过"自动"的隧道重建起来；失败不影响进入界面，但要给出反馈
       restoreAuto()
@@ -504,7 +519,7 @@ export default function App() {
   const openHost = useCallback(
     (host: Host) => {
       const kind: TabKind =
-        host.protocol === "ftp" || host.protocol === "ftps"
+        host.protocol === "ftp" || host.protocol === "ftps" || host.protocol === "sftp"
           ? "files"
           : host.protocol === "vnc"
           ? "vnc"
@@ -522,9 +537,12 @@ export default function App() {
     if (h.protocol === "ftp" || h.protocol === "ftps") return ["files"];
     if (h.protocol === "vnc") return ["vnc"];
     if (h.protocol === "rdp") return ["rdp"];
-    // Telnet 只有一个终端，没有 SFTP 也没有图形桌面
-    if (h.protocol === "telnet") return ["terminal"];
-    return ["terminal", "files", "vnc"];
+    // Telnet / 串口只有一个终端，没有 SFTP 也没有图形桌面
+    if (h.protocol === "telnet" || h.protocol === "serial") return ["terminal"];
+    // SSH/SFTP 共用 SSH 连接：终端 + 文件；VNC 只属于 SSH 主机
+    if (h.protocol === "sftp") return ["terminal", "files"];
+    if (h.protocol === "ssh") return ["terminal", "files", "vnc"];
+    return ["terminal"];
   };
 
   // 演示/截图用：`?tab=files` / `?tab=vnc` 直接落到对应视图，不用手点
@@ -536,11 +554,18 @@ export default function App() {
     const q = new URLSearchParams(location.search).get("tab");
     const kind: TabKind =
       q === "files" ? "files" : q === "vnc" ? "vnc" : q === "rdp" ? "rdp" : "terminal";
-    // 协议要匹配：VNC 视图只能落在 VNC 主机上，否则真实模式会拿 SSH 主机去连 5900
-    const want = kind === "vnc" ? "vnc" : kind === "rdp" ? "rdp" : kind === "files" ? "ssh" : "ssh";
+    // 协议要匹配：桌面视图只能落在对应协议主机上，文件视图落在 SSH/SFTP 主机上
+    const wants =
+      kind === "vnc"
+        ? ["vnc"]
+        : kind === "rdp"
+        ? ["rdp"]
+        : kind === "files"
+        ? ["ssh", "sftp"]
+        : ["ssh"];
     const pick =
-      hosts.find((h) => h.protocol === want && !h.jump) ??
-      hosts.find((h) => h.protocol === want) ??
+      hosts.find((h) => wants.includes(h.protocol) && !h.jump) ??
+      hosts.find((h) => wants.includes(h.protocol)) ??
       hosts[0];
     void openTab(pick, kind);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -620,46 +645,69 @@ export default function App() {
     return () => document.removeEventListener("contextmenu", onCtx, true);
   }, []);
 
-  // Ctrl+K 命令面板；Ctrl+N 新增主机；Ctrl+W 关标签
+  // 全局快捷键只在没有弹窗/浮层、焦点不在输入框或终端时生效：
+  // 避免覆盖终端/输入框自己的编辑键，也避免在表单里按 Ctrl+N/Ctrl+W 误开/误关。
+  const shortcutBlocked =
+    needUnlock ||
+    !!hostDialog ||
+    importOpen ||
+    settingsOpen ||
+    helpOpen ||
+    marketOpen ||
+    opsOpen ||
+    !!tabMenu;
   useEffect(() => {
+    const inTyping = (el: HTMLElement | null) => {
+      if (!el) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable ||
+        !!el.closest("input, textarea, select, [contenteditable='true']")
+      );
+    };
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       const k = e.key.toLowerCase();
-      // 终端里 Ctrl+W / Ctrl+L / Ctrl+N / Ctrl+K 是 shell/readline 自己的编辑键
-      // （Ctrl+K 是 kill-line），不能被全局快捷键劫持
       const el = e.target as HTMLElement | null;
-      const inTerm = !!el?.closest(".xterm");
-      if (inTerm && (k === "w" || k === "l" || k === "n" || k === "k")) return;
+      // 终端里所有全局快捷键都让给 shell/readline（Ctrl+K/W/L/N 等）
+      if (el?.closest(".xterm")) return;
+      if (inTyping(el)) return;
       if (k === "k") {
+        // 命令面板打开时，Ctrl+K 只负责关闭；面板搜索框会先命中上面的输入框守卫
         e.preventDefault();
-        if (!needUnlock) setPaletteOpen((v) => !v);
+        if (paletteOpen) setPaletteOpen(false);
+        else if (!shortcutBlocked) setPaletteOpen(true);
+        return;
       }
+      if (shortcutBlocked) return;
       if (k === "n") {
         e.preventDefault();
-        if (!needUnlock) setHostDialog({});
+        setHostDialog({});
       }
       if (k === "w" && activeKey) {
         e.preventDefault();
         void closeTab(activeKey);
       }
-      if (k === "l" && !needUnlock) {
+      if (k === "l") {
         e.preventDefault();
         void lockNow();
       }
       if (k === "/" || e.key === "?") {
         e.preventDefault();
-        if (!needUnlock) setHelpOpen((v) => !v);
+        setHelpOpen((v) => !v);
       }
     };
     /** `?` 不带修饰键也要能开，但输入框里打字不能误触 */
     const onPlainKey = (e: KeyboardEvent) => {
       if (e.key !== "?" || e.ctrlKey || e.metaKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
-      const tag = el?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || el?.isContentEditable) return;
+      if (inTyping(el)) return;
       // 终端里 `?` 是输入给远端 shell 的普通字符
       if (el?.closest(".xterm")) return;
-      if (needUnlock) return;
+      if (shortcutBlocked) return;
       e.preventDefault();
       setHelpOpen((v) => !v);
     };
@@ -669,21 +717,52 @@ export default function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keydown", onPlainKey);
     };
-  }, [needUnlock, activeKey, closeTab, lockNow]);
+  }, [
+    needUnlock,
+    activeKey,
+    closeTab,
+    lockNow,
+    shortcutBlocked,
+    paletteOpen,
+  ]);
 
-  // Esc 关闭最上层的弹窗：不要求焦点恰好在弹窗内，鼠标点过别处也能退出
+  // Esc 按实际打开顺序关闭最上层弹窗（后打开的优先），而不是固定优先级
+  const modalSeq = useRef(0);
+  const modalOpenSince = useRef<Record<string, number>>({});
+  const modalClosers = useRef<Record<string, () => void>>({});
+  modalClosers.current = {
+    host: () => setHostDialog(null),
+    import: () => setImportOpen(false),
+    settings: () => setSettingsOpen(false),
+    help: () => setHelpOpen(false),
+    palette: () => setPaletteOpen(false),
+  };
+  useEffect(() => {
+    const flags: Record<string, boolean> = {
+      host: !!hostDialog,
+      import: importOpen,
+      settings: settingsOpen,
+      help: helpOpen,
+      palette: paletteOpen,
+    };
+    for (const key of Object.keys(modalClosers.current)) {
+      if (flags[key] && !(key in modalOpenSince.current)) {
+        modalOpenSince.current[key] = ++modalSeq.current;
+      } else if (!flags[key]) {
+        delete modalOpenSince.current[key];
+      }
+    }
+  }, [hostDialog, importOpen, settingsOpen, helpOpen, paletteOpen]);
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (hostDialog) setHostDialog(null);
-      else if (importOpen) setImportOpen(false);
-      else if (settingsOpen) setSettingsOpen(false);
-      else if (helpOpen) setHelpOpen(false);
-      else if (paletteOpen) setPaletteOpen(false);
+      const top = Object.entries(modalOpenSince.current).sort((a, b) => b[1] - a[1])[0];
+      if (!top) return;
+      modalClosers.current[top[0]]?.();
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
-  }, [hostDialog, importOpen, settingsOpen, helpOpen, paletteOpen]);
+  }, []);
 
   const groups = useMemo(
     () => [...new Set(hosts.map((h) => h.group?.trim()).filter(Boolean))] as string[],
@@ -930,6 +1009,7 @@ export default function App() {
                           sessionId={tab.sessionId}
                           hostId={tab.hostId}
                           hostName={host.name}
+                          protocol={host.protocol}
                           confirmDanger={settings.confirmDanger}
                           fontSize={settings.terminalFontSize}
                           theme={settings.theme}
@@ -957,6 +1037,7 @@ export default function App() {
                             sessionId={splitId}
                             hostId={tab.hostId}
                             hostName={host.name}
+                            protocol={host.protocol}
                             confirmDanger={settings.confirmDanger}
                             fontSize={settings.terminalFontSize}
                             theme={settings.theme}
@@ -980,6 +1061,7 @@ export default function App() {
                       hostId={host.id}
                       protocol={host.protocol}
                       settings={settings}
+                      active={active}
                       onTogglePreview={() => patchSettings({ showPreview: !settings.showPreview })}
                     />
                   </div>
@@ -1003,6 +1085,7 @@ export default function App() {
 
       {hostDialog && (
         <HostDialog
+          key={hostDialog.host?.id ?? "new"}
           initial={hostDialog.host ?? null}
           groups={groups}
           hosts={hosts}
@@ -1031,6 +1114,7 @@ export default function App() {
 
       {importOpen && (
         <SshImport
+          existing={hosts}
           onClose={() => setImportOpen(false)}
           onDone={(n) => {
             void refresh();

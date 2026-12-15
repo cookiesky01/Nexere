@@ -335,6 +335,18 @@ impl SshClient {
         })
     }
 
+    /// 带整体超时的 [`SshClient::exec`]。超时后丢弃通道并返回可读错误，
+    /// 避免远端进程挂住导致桌面端命令/界面永久等待。
+    pub async fn exec_timeout(&self, command: &str, timeout: Duration) -> Result<ExecOutput> {
+        match tokio::time::timeout(timeout, self.exec(command)).await {
+            Ok(r) => r,
+            Err(_) => Err(Error::Other(format!(
+                "命令执行超时（{} 秒内未返回）",
+                timeout.as_secs()
+            ))),
+        }
+    }
+
     /// 开一个交互式 shell（带 PTY）。
     pub async fn open_shell(&self, term: &str, cols: u32, rows: u32) -> Result<SshSession> {
         let channel = self.channel_open_session().await?;

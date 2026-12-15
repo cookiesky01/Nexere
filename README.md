@@ -75,14 +75,14 @@
 ### 1. 下载安装（Windows 10/11 x64）
 
 - **GitHub Releases（推荐）**：<https://github.com/cookiesky01/Nexere/releases/latest>  
-  下载 `Nexere_0.9.3_x64-setup.exe`（安装版）或 `Nexere_0.9.3_x64-portable.zip`（免安装）。
+  下载 `Nexere_0.9.4_x64-setup.exe`（安装版）或 `Nexere_0.9.4_x64-portable.zip`（免安装）。
 - **百度网盘（GitHub 访问不畅时）**：<https://pan.baidu.com/s/1t4VF3ucYG6mdZS7T1IoHNQ?pwd=2026>，提取码 `2026`。  
   也可以直接在应用内打开「设置 → 版本」点击手动更新入口。
 
 | 产物 | 说明 |
 |---|---|
-| `Nexere_0.9.3_x64-setup.exe` | 安装版：当前用户安装，免管理员；开始菜单与可选桌面快捷方式；带卸载项；安装前检测 WebView2 |
-| `Nexere_0.9.3_x64-portable.zip` | 免安装版：解压即用，含桌面端、`nexere-cli.exe`、`nexere-web.exe`、使用说明、`docs/` 文档与 38 张截图 |
+| `Nexere_0.9.4_x64-setup.exe` | 安装版：当前用户安装，免管理员；开始菜单与可选桌面快捷方式；带卸载项；安装前检测 WebView2 |
+| `Nexere_0.9.4_x64-portable.zip` | 免安装版：解压即用，含桌面端、`nexere-cli.exe`、`nexere-web.exe`、使用说明、`docs/` 文档与 38 张截图 |
 
 - **校验**：Release 附件中的 `SHA256SUMS.txt` 与对应 `.sha256` 文件；PowerShell 可用 `Get-FileHash <文件> -Algorithm SHA256`。**请以 Release 附件为准**。
 - **未签名**：首次运行 SmartScreen 可能提示“更多信息 → 仍要运行”；介意可自行从源码构建。
@@ -101,10 +101,10 @@ Linux / macOS 当前**不提供预编译包**，请按「从源码构建」在�
 ### 3. 连接并开始工作
 
 - **终端**：点主机即可打开标签；标签常驻，切走再切回不丢输出。右键终端可复制、粘贴、全选、清屏、搜索、回到最新输出；右侧常显滚动条可拖动查看历史。
-- **文件**：打开「文件」标签进入双栏文件管理；本机窗格默认打开 `~/Downloads`，下载的文件落在本地窗格当前目录，传输完成后可直接「打开文件夹」。
+- **文件**：打开「文件」标签进入双栏文件管理；本机窗格默认打开 `~/Downloads`，下载的文件落在本地窗格当前目录，传输完成后可直接「打开文件夹」。路径栏可分段点击跳转或点铅笔/当前段编辑完整路径，长路径可横向滚动。
 - **远程桌面**：在主机上添加 RDP 或 VNC 桌面，双击打开；支持适应窗口 / 1:1 / 全屏、剪贴板、断线内联重连与证书变更确认。
 - **侧栏多选**：勾选多台主机后，可「批量执行」（自动带入运维台并预选）或「批量删除」；右键已选主机同样可批量操作。
-- **应用市场**：在「运维工具台 → 应用市场」选择远端主机，一键安装；运行中的应用可「打开」或「停止」。DSH 会按实际监听端口与 `?token=` 打开，停止时同时关闭窗口与隧道。
+- **应用市场**：在「运维工具台 → 应用市场」选择远端主机，一键安装；运行中的应用可「打开」或「停止」。DSH 会按实际监听端口与有效的 `?token=` 打开（旧 token 失效时自动重启），停止时同时关闭窗口与隧道。
 
 > 更细的逐按钮说明、快捷键、FAQ 与数据迁移见 [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md)；在线版见 <https://nexere.readthedocs.io/>。
 
@@ -175,8 +175,8 @@ cargo build --release --features custom-protocol
 
 ```powershell
 cd installer
-.\build-portable.ps1        # UI + CLI + Web + 桌面端 → dist\Nexere_0.9.3_x64-portable.zip
-.\build-installer.ps1       # makensis 编译 nexere.nsi → dist\Nexere_0.9.3_x64-setup.exe
+.\build-portable.ps1        # UI + CLI + Web + 桌面端 → dist\Nexere_0.9.4_x64-portable.zip
+.\build-installer.ps1       # makensis 编译 nexere.nsi → dist\Nexere_0.9.4_x64-setup.exe
 ```
 
 本机产物在 `dist/`（已忽略提交）；正式分发以 GitHub Releases 为准。CI / 发布流程、Linux / macOS 源码构建与手动打包说明见 [`installer/README.md`](installer/README.md) 与 [`docs/RELEASE.md`](docs/RELEASE.md)。
