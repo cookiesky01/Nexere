@@ -737,7 +737,7 @@ fn pick_file_format(formats: &[ClipboardFormat]) -> Option<ClipboardFormatId> {
 }
 
 /// 校验图片尺寸并返回 RGBA；尺寸/字节超限时放弃。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn validate_image(width: usize, height: usize, rgba: Vec<u8>) -> Option<(usize, usize, Vec<u8>)> {
     if width == 0 || height == 0 || width.saturating_mul(height) > MAX_IMAGE_PIXELS {
         return None;
