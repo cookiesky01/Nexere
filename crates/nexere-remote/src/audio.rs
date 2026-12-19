@@ -1,14 +1,19 @@
 //! 远程系统音频（仅控制端方向：被控端采集系统输出，控制端播放）。
 //! Windows 使用 WASAPI 回环采集 + waveOut 播放；其他平台暂不支持。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// 统一的 PCM 格式：48 kHz、双声道、16 位有符号整数。
 pub const SAMPLE_RATE: u32 = 48_000;
+#[cfg(windows)]
 pub const CHANNELS: u16 = 2;
+#[cfg(windows)]
 pub const BLOCK_ALIGN: usize = 4;
 /// 每块约 20ms 音频。
+#[cfg(windows)]
 pub const CHUNK_BYTES: usize = 3_840;
 
 /// 启动系统声音采集，允许失败（例如无播放设备）；成功时后台线程循环回调 PCM 块。

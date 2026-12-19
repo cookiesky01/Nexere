@@ -1,7 +1,9 @@
 //! 远程输入注入。Windows 使用 SendInput；其他平台返回不支持。
 
 use crate::error::{Error, Result};
-use crate::protocol::{InputEvent, MouseButton};
+use crate::protocol::InputEvent;
+#[cfg(windows)]
+use crate::protocol::MouseButton;
 
 #[cfg(windows)]
 pub fn inject_input(event: &InputEvent) -> Result<()> {
