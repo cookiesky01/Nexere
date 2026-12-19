@@ -7,7 +7,7 @@
  * 语言放第一栏：它是"进来第一眼要改"的东西，藏在最后一行等于没有。
  */
 import { useEffect, useState } from "react";
-import type { Lang, Settings } from "../types";
+import type { Lang, RdpKnownHost, Settings } from "../types";
 import { useT } from "../i18n";
 import { api } from "../api";
 import { useServerSettings } from "../serverSettings";
@@ -43,10 +43,44 @@ export default function SettingsDialog({ settings, onChange, onClose, onLock }: 
   const t = useT();
   const [server, patchServer] = useServerSettings();
   const [autostart, setAutostart] = useState(false);
+  const [rdpHosts, setRdpHosts] = useState<RdpKnownHost[] | null>(null);
+  const [rdpErr, setRdpErr] = useState("");
 
   useEffect(() => {
     api.autostartGet().then(setAutostart).catch(() => {});
+    api
+      .rdpKnownHosts()
+      .then(setRdpHosts)
+      .catch(() => setRdpHosts([]));
   }, []);
+
+  const splitRdpKey = (key: string): [string, number] => {
+    if (key.startsWith("[")) {
+      const end = key.lastIndexOf("]:");
+      return [key.slice(1, end), Number(key.slice(end + 2))];
+    }
+    const at = key.lastIndexOf(":");
+    return [key.slice(0, at), Number(key.slice(at + 1))];
+  };
+  const forgetRdp = async (key: string) => {
+    const [host, port] = splitRdpKey(key);
+    try {
+      await api.rdpForgetHost(host, port);
+      setRdpHosts((list) => (list ?? []).filter((h) => h.key !== key));
+      setRdpErr("");
+    } catch {
+      setRdpErr(t("删除失败"));
+    }
+  };
+
+  // Esc 关闭设置；与其它对话框保持一致，避免设置面板挡住后续操作
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const toggleAutostart = async (next: boolean) => {
     setAutostart(next);
@@ -99,7 +133,7 @@ export default function SettingsDialog({ settings, onChange, onClose, onLock }: 
           <div className="setting-row">
             <div>
               <div className="setting-name">{t("主题")}</div>
-              <div className="setting-desc">{t("深色主题适用于低光照环境，浅色主题适用于明亮环境")}</div>
+              <div className="setting-desc">{t("深色主题适用于低光照环境，浅色主题适用于明亮环境；高对比度强化边框、文字与焦点提示")}</div>
             </div>
             <div className="seg">
               <button
@@ -113,6 +147,13 @@ export default function SettingsDialog({ settings, onChange, onClose, onLock }: 
                 onClick={() => set("theme", "light")}
               >
                 {t("亮色")}
+              </button>
+              <button
+                className={settings.theme === "high-contrast" ? "on" : ""}
+                onClick={() => set("theme", "high-contrast")}
+                data-testid="theme-high-contrast"
+              >
+                {t("高对比")}
               </button>
             </div>
           </div>
@@ -287,6 +328,41 @@ export default function SettingsDialog({ settings, onChange, onClose, onLock }: 
 
           <div className="setting-row">
             <div>
+              <div className="setting-name">{t("X11 转发")}</div>
+              <div className="setting-desc">
+                {t("在 SSH 终端中转发远端 X11 到本机 X 服务器；需先启动 VcXsrv/Xming 并允许本地连接，对新建终端生效")}
+              </div>
+            </div>
+            <button
+              className={`switch ${server.x11Forward ? "on" : ""}`}
+              onClick={() => patchServer({ x11Forward: !server.x11Forward })}
+              aria-pressed={server.x11Forward}
+            >
+              <span />
+            </button>
+          </div>
+
+          {server.x11Forward && (
+            <div className="setting-row">
+              <div>
+                <div className="setting-name">{t("X11 显示地址")}</div>
+                <div className="setting-desc">
+                  {t("本机 X 服务器地址，如 127.0.0.1:0（VcXsrv/Xming 默认 TCP 6000）或 Linux 下的 :0")}
+                </div>
+              </div>
+              <input
+                className="input"
+                style={{ width: 170 }}
+                value={server.x11Display}
+                placeholder="127.0.0.1:0"
+                onChange={(e) => patchServer({ x11Display: e.target.value })}
+                aria-label={t("X11 显示地址")}
+              />
+            </div>
+          )}
+
+          <div className="setting-row">
+            <div>
               <div className="setting-name">{t("文件面板跟随终端目录")}</div>
               <div className="setting-desc">
                 {t("终端内 cd 之后，文件面板同步跳到该路径（需 shell 支持 OSC 7 上报）")}
@@ -369,6 +445,37 @@ export default function SettingsDialog({ settings, onChange, onClose, onLock }: 
           <AiSection settings={settings} onChange={onChange} />
           <SyncSection />
           <UpdateSection settings={settings} />
+          <div className="setting-section rdp-known-section">
+            <div className="setting-section-title">{t("已信任的 RDP 证书")}</div>
+            <div className="setting-desc">
+              {t("首次连接记录的服务器证书 SHA-256 指纹；删除后下次连接会重新按首次信任处理")}
+            </div>
+            {rdpHosts !== null && rdpHosts.length === 0 && (
+              <div className="rdp-known-empty">{t("暂无已信任的 RDP 证书")}</div>
+            )}
+            {rdpHosts !== null && rdpHosts.length > 0 && (
+              <ul className="rdp-known-list">
+                {rdpHosts.map((h) => (
+                  <li key={h.key} className="rdp-known-item">
+                    <div className="rdp-known-info">
+                      <div className="rdp-known-host">{h.key}</div>
+                      <div className="rdp-known-fp" title={h.fingerprint}>
+                        SHA256 {h.fingerprint}
+                      </div>
+                    </div>
+                    <button
+                      className="btn"
+                      data-testid="rdp-forget"
+                      onClick={() => void forgetRdp(h.key)}
+                    >
+                      {t("删除")}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {rdpErr && <div className="remote-error">{rdpErr}</div>}
+          </div>
           <AuditSection />
         </div>
 

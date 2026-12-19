@@ -6,10 +6,11 @@ members = [
     "crates/nexere-cli",
     "crates/nexere-web",
     "crates/nexere-rdp",
+    "crates/nexere-remote",
 ]
 
 [workspace.package]
-version = "0.9.4"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.80"
 license = "AGPL-3.0-or-later"

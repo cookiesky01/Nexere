@@ -7,8 +7,9 @@
 //! 2. 请求帧更新，把服务端推过来的矩形解码成 RGBA
 //! 3. 把键盘鼠标事件编码回去
 //!
-//! 支持的编码：Raw、CopyRect、Hextile（TigerVNC / RealVNC / UltraVNC 都支持这套组合）。
-//! ZRLE / Tight 需要额外的 zlib 流状态，收益是带宽，局域网场景不是瓶颈，暂不做。
+//! 支持的编码：Raw、CopyRect、Hextile、ZRLE、Tight（含 TightPNG）。ZRLE/Tight 使用会话级 zlib 流，
+//! 对带宽更友好；Tight 的 JPEG 压缩分支暂不支持（客户端不声明 JPEG 质量，
+//! 合规服务端不会发送 JPEG 矩形）。
 //!
 //! 不支持：VeNCrypt / TLS 隧道（企业内网常见）、Apple Remote Desktop。
 //! 这两种会在握手阶段明确报错，而不是连上以后花屏。
@@ -137,6 +138,261 @@ impl PixelFormat {
     }
 }
 
+/// ZRLE/TRLE 的 CPIXEL 长度与对齐方式：32 位真彩色、深度 ≤24 且 RGB 位全部落在低 24 位
+/// 或高 24 位时使用 3 字节压缩像素，否则与普通 PIXEL 相同。返回 (字节数, 是否取高 24 位)。
+fn cpixel_kind(pf: &PixelFormat) -> (usize, bool) {
+    if pf.true_color && pf.bpp == 32 && pf.depth <= 24 {
+        let bits = |shift: u8, max: u16| -> (u8, u8) {
+            let width = 16 - max.leading_zeros() as u8;
+            (shift, shift.saturating_add(width))
+        };
+        let fields = [
+            bits(pf.red_shift, pf.red_max),
+            bits(pf.green_shift, pf.green_max),
+            bits(pf.blue_shift, pf.blue_max),
+        ];
+        let low = fields.iter().all(|&(_, hi)| hi <= 24);
+        let high = fields.iter().all(|&(lo, _)| lo >= 8);
+        if low || high {
+            // 两边都满足（RGB 位恰好落在中间 16 位）时按低 3 字节处理
+            return (3, high && !low);
+        }
+    }
+    (pf.bytes_per_pixel(), false)
+}
+
+/// 把一个 CPIXEL（3 或 4 字节）转换成 RGBA。
+fn decode_cpixel(pf: &PixelFormat, bytes: &[u8]) -> [u8; 4] {
+    let (cpb, high) = cpixel_kind(pf);
+    if cpb == pf.bytes_per_pixel() {
+        return pf.decode(bytes);
+    }
+    // 还原成 32 位像素值：3 字节是高 24 位还是低 24 位由布局决定
+    let b = [bytes[0] as u32, bytes[1] as u32, bytes[2] as u32];
+    let v = if high {
+        if pf.big_endian {
+            (b[0] << 24) | (b[1] << 16) | (b[2] << 8)
+        } else {
+            (b[0] << 8) | (b[1] << 16) | (b[2] << 24)
+        }
+    } else if pf.big_endian {
+        (b[0] << 16) | (b[1] << 8) | b[2]
+    } else {
+        b[0] | (b[1] << 8) | (b[2] << 16)
+    };
+    let chan = |shift: u8, max: u16| -> u8 {
+        if max == 0 {
+            return 0;
+        }
+        let raw = (v >> shift) & max as u32;
+        ((raw * 255 + max as u32 / 2) / max as u32) as u8
+    };
+    [
+        chan(pf.red_shift, pf.red_max),
+        chan(pf.green_shift, pf.green_max),
+        chan(pf.blue_shift, pf.blue_max),
+        255,
+    ]
+}
+
+/// 向会话级 zlib 解码器写入一个 ZRLE 压缩块，并取回本次解出的字节。
+fn inflate_zrle(
+    decoder: &mut flate2::write::ZlibDecoder<Vec<u8>>,
+    compressed: &[u8],
+) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    decoder
+        .write_all(compressed)
+        .map_err(|e| Error::Other(format!("VNC ZRLE 解压失败：{e}")))?;
+    decoder
+        .flush()
+        .map_err(|e| Error::Other(format!("VNC ZRLE 解压失败：{e}")))?;
+    Ok(std::mem::take(decoder.get_mut()))
+}
+
+struct ZrleReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ZrleReader<'a> {
+    fn u8(&mut self) -> Result<u8> {
+        let b = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| Error::Other("VNC ZRLE 数据不完整".into()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| Error::Other("VNC ZRLE 数据越界".into()))?;
+        if end > self.data.len() {
+            return Err(Error::Other("VNC ZRLE 数据不完整".into()));
+        }
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_zrle_into(
+    pf: &PixelFormat,
+    fb: &mut [u8],
+    fb_w: u16,
+    fb_h: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    data: &[u8],
+) -> Result<()> {
+    let cpb = cpixel_kind(pf).0;
+    let mut rd = ZrleReader { data, pos: 0 };
+    let set_px = |fb: &mut [u8], px: usize, py: usize, color: [u8; 4]| {
+        if px < fb_w as usize && py < fb_h as usize {
+            let o = (py * fb_w as usize + px) * 4;
+            if o + 4 <= fb.len() {
+                fb[o..o + 4].copy_from_slice(&color);
+            }
+        }
+    };
+    let tile_color = |pf: &PixelFormat, rd: &mut ZrleReader| -> Result<[u8; 4]> {
+        let b = rd.bytes(cpb)?;
+        Ok(decode_cpixel(pf, b))
+    };
+
+    let mut ty = 0u16;
+    while ty < h {
+        let th = 64.min(h - ty);
+        let mut tx = 0u16;
+        while tx < w {
+            let tw = 64.min(w - tx);
+            let tile_w = tw as usize;
+            let tile_h = th as usize;
+            let tile_px = tile_w * tile_h;
+            let sub = rd.u8()?;
+            let ox = (x + tx) as usize;
+            let oy = (y + ty) as usize;
+
+            match sub {
+                0 => {
+                    // Raw：逐行读 CPIXEL（无需按行补齐）
+                    for row in 0..tile_h {
+                        for col in 0..tile_w {
+                            let color = tile_color(pf, &mut rd)?;
+                            set_px(fb, ox + col, oy + row, color);
+                        }
+                    }
+                }
+                1 => {
+                    let color = tile_color(pf, &mut rd)?;
+                    for row in 0..tile_h {
+                        for col in 0..tile_w {
+                            set_px(fb, ox + col, oy + row, color);
+                        }
+                    }
+                }
+                2..=16 => {
+                    let n = sub as usize;
+                    let mut palette = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        palette.push(tile_color(pf, &mut rd)?);
+                    }
+                    let bpp = if n == 2 {
+                        1
+                    } else if n <= 4 {
+                        2
+                    } else {
+                        4
+                    };
+                    let row_bytes = (tile_w * bpp).div_ceil(8);
+                    for row in 0..tile_h {
+                        let packed = rd.bytes(row_bytes)?;
+                        for col in 0..tile_w {
+                            let bit = col * bpp;
+                            let byte = packed[bit / 8];
+                            let shift = 8 - bpp - (bit % 8);
+                            let idx = ((byte >> shift) & ((1u8 << bpp) - 1)) as usize;
+                            let color = palette
+                                .get(idx)
+                                .ok_or_else(|| Error::Other("VNC ZRLE 调色板索引越界".into()))?;
+                            set_px(fb, ox + col, oy + row, *color);
+                        }
+                    }
+                }
+                128 => {
+                    // 纯 RLE：像素 + 长度（255 表示继续累加，最终长度 = 累加和 + 1）
+                    let mut placed = 0usize;
+                    while placed < tile_px {
+                        let color = tile_color(pf, &mut rd)?;
+                        let mut len_minus_one = 0usize;
+                        loop {
+                            let b = rd.u8()?;
+                            len_minus_one += b as usize;
+                            if b != 255 {
+                                break;
+                            }
+                        }
+                        let run = (len_minus_one + 1).min(tile_px - placed);
+                        for _ in 0..run {
+                            let col = placed % tile_w;
+                            let row = placed / tile_w;
+                            set_px(fb, ox + col, oy + row, color);
+                            placed += 1;
+                        }
+                    }
+                }
+                130..=255 => {
+                    // 调色板 RLE：调色板大小 sub-128；索引字节最高位为 1 表示带长度
+                    let n = (sub - 128) as usize;
+                    let mut palette = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        palette.push(tile_color(pf, &mut rd)?);
+                    }
+                    let mut placed = 0usize;
+                    while placed < tile_px {
+                        let first = rd.u8()?;
+                        let (idx, run) = if first & 0x80 != 0 {
+                            let idx = (first & 0x7f) as usize;
+                            let mut len_minus_one = 0usize;
+                            loop {
+                                let b = rd.u8()?;
+                                len_minus_one += b as usize;
+                                if b != 255 {
+                                    break;
+                                }
+                            }
+                            (idx, len_minus_one + 1)
+                        } else {
+                            (first as usize, 1)
+                        };
+                        let color = *palette
+                            .get(idx)
+                            .ok_or_else(|| Error::Other("VNC ZRLE 调色板索引越界".into()))?;
+                        let run = run.min(tile_px - placed);
+                        for _ in 0..run {
+                            let col = placed % tile_w;
+                            let row = placed / tile_w;
+                            set_px(fb, ox + col, oy + row, color);
+                            placed += 1;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Error::Other(format!("VNC ZRLE 不支持子编码 {sub}")));
+                }
+            }
+            tx += 64;
+        }
+        ty += 64;
+    }
+    Ok(())
+}
+
 /// 把字符串压成 RFB 剪贴板要求的 Latin-1。
 ///
 /// 一个字符一个字节；超出范围的（比如中文）替换成 `?`。
@@ -146,6 +402,262 @@ pub fn latin1_bytes(text: &str) -> Vec<u8> {
         .map(|c| if (c as u32) <= 0xff { c as u8 } else { b'?' })
         .take(1 << 20)
         .collect()
+}
+
+/// Tight 编码的 TPIXEL 字节数：32 位真彩色、depth=24 且 RGB 各 8 位时压缩成 3 字节 R,G,B。
+fn tight_tpixel_len(pf: &PixelFormat) -> usize {
+    if pf.true_color
+        && pf.bpp == 32
+        && pf.depth == 24
+        && pf.red_max == 255
+        && pf.green_max == 255
+        && pf.blue_max == 255
+    {
+        3
+    } else {
+        pf.bytes_per_pixel()
+    }
+}
+
+fn decode_tpixel(pf: &PixelFormat, bytes: &[u8]) -> [u8; 4] {
+    if tight_tpixel_len(pf) == 3 && pf.bytes_per_pixel() == 4 {
+        [bytes[0], bytes[1], bytes[2], 255]
+    } else {
+        pf.decode(bytes)
+    }
+}
+
+/// Tight 的 1~3 字节紧凑长度：每字节 7 位小端分组，第三字节用满 8 位。
+#[cfg_attr(not(test), allow(dead_code))]
+fn tight_compact_len(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let b0 = *data
+        .get(*pos)
+        .ok_or_else(|| Error::Other("VNC Tight 数据不完整".into()))?;
+    *pos += 1;
+    if b0 & 0x80 == 0 {
+        return Ok(b0 as usize);
+    }
+    let b1 = *data
+        .get(*pos)
+        .ok_or_else(|| Error::Other("VNC Tight 数据不完整".into()))?;
+    *pos += 1;
+    if b1 & 0x80 == 0 {
+        return Ok(((b0 & 0x7f) as usize) | (((b1 & 0x7f) as usize) << 7));
+    }
+    let b2 = *data
+        .get(*pos)
+        .ok_or_else(|| Error::Other("VNC Tight 数据不完整".into()))?;
+    *pos += 1;
+    Ok(((b0 & 0x7f) as usize) | (((b1 & 0x7f) as usize) << 7) | ((b2 as usize) << 14))
+}
+
+/// 向 Tight 的某个会话级 zlib 流写入一块数据并取出本次解出的字节。
+fn inflate_tight(
+    decoder: &mut flate2::write::ZlibDecoder<Vec<u8>>,
+    compressed: &[u8],
+) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    decoder
+        .write_all(compressed)
+        .map_err(|e| Error::Other(format!("VNC Tight 解压失败：{e}")))?;
+    decoder
+        .flush()
+        .map_err(|e| Error::Other(format!("VNC Tight 解压失败：{e}")))?;
+    Ok(std::mem::take(decoder.get_mut()))
+}
+
+/// 就地还原 Tight 渐变过滤器：逐分量用左侧+上方-左上预测，差值按 MAX+1 回绕。
+fn tight_reconstruct_gradient(data: &mut [u8], w: usize, h: usize, tpx: usize) -> Result<()> {
+    if tpx != 3 {
+        return Err(Error::Other(
+            "VNC Tight 渐变过滤器目前只支持 32 位 RGB 真彩色（3 字节 TPIXEL）".into(),
+        ));
+    }
+    let row_len = w * tpx;
+    if data.len() < row_len * h {
+        return Err(Error::Other("VNC Tight 渐变数据不完整".into()));
+    }
+    for r in 0..h {
+        for c in 0..w {
+            for k in 0..tpx {
+                let idx = r * row_len + c * tpx + k;
+                let up = if r > 0 {
+                    data[(r - 1) * row_len + c * tpx + k] as i32
+                } else {
+                    0
+                };
+                let left = if c > 0 {
+                    data[r * row_len + (c - 1) * tpx + k] as i32
+                } else {
+                    0
+                };
+                let up_left = if r > 0 && c > 0 {
+                    data[(r - 1) * row_len + (c - 1) * tpx + k] as i32
+                } else {
+                    0
+                };
+                let mut pred = up + left - up_left;
+                pred = pred.clamp(0, 255);
+                let delta = data[idx] as i32;
+                data[idx] = ((pred + delta) & 0xff) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 解 TightPNG 压缩块：PNG 的宽高必须与服务端矩形一致，统一输出 RGBA8。
+fn decode_tight_png(data: &[u8], w: u16, h: u16) -> Result<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| Error::Other(format!("VNC TightPNG 头解析失败：{e}")))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| Error::Other(format!("VNC TightPNG 解码失败：{e}")))?;
+    if info.width != w as u32 || info.height != h as u32 {
+        return Err(Error::Other(format!(
+            "VNC TightPNG 尺寸不匹配：期望 {w}×{h}，实际 {}×{}",
+            info.width, info.height
+        )));
+    }
+    let bytes = &buf[..info.buffer_size()];
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    match info.color_type {
+        png::ColorType::Rgba => out.extend_from_slice(bytes),
+        png::ColorType::Rgb => {
+            for px in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &v in bytes {
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        other => {
+            return Err(Error::Other(format!(
+                "VNC TightPNG 使用了不支持的 PNG 颜色类型 {other:?}"
+            )))
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_rgba(fb: &mut [u8], fb_w: u16, fb_h: u16, x: u16, y: u16, w: u16, h: u16, rgba: &[u8]) {
+    let stride = fb_w as usize * 4;
+    for row in 0..h as usize {
+        let yy = y as usize + row;
+        if yy >= fb_h as usize {
+            continue;
+        }
+        let src_row = row * w as usize * 4;
+        for col in 0..w as usize {
+            let xx = x as usize + col;
+            if xx >= fb_w as usize {
+                continue;
+            }
+            let src = src_row + col * 4;
+            if src + 4 > rgba.len() {
+                return;
+            }
+            let o = yy * stride + xx * 4;
+            fb[o..o + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tight_blit_pixels(
+    fb: &mut [u8],
+    fb_w: u16,
+    fb_h: u16,
+    pf: &PixelFormat,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    tpxels: &[u8],
+) {
+    let tpx = tight_tpixel_len(pf);
+    let stride = fb_w as usize * 4;
+    for row in 0..h as usize {
+        let yy = y as usize + row;
+        if yy >= fb_h as usize {
+            continue;
+        }
+        for col in 0..w as usize {
+            let xx = x as usize + col;
+            if xx >= fb_w as usize {
+                continue;
+            }
+            let src = (row * w as usize + col) * tpx;
+            if src + tpx > tpxels.len() {
+                return;
+            }
+            let px = decode_tpixel(pf, &tpxels[src..src + tpx]);
+            let o = yy * stride + xx * 4;
+            fb[o..o + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tight_blit_palette(
+    fb: &mut [u8],
+    fb_w: u16,
+    fb_h: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    palette: &[[u8; 4]],
+    bits: u8,
+    indices: &[u8],
+) -> Result<()> {
+    let row_bytes = if bits == 1 {
+        (w as usize).div_ceil(8)
+    } else {
+        w as usize
+    };
+    for row in 0..h as usize {
+        let yy = y as usize + row;
+        if yy >= fb_h as usize {
+            continue;
+        }
+        let row_start = row * row_bytes;
+        for col in 0..w as usize {
+            let xx = x as usize + col;
+            if xx >= fb_w as usize {
+                continue;
+            }
+            let idx = if bits == 1 {
+                let byte = *indices
+                    .get(row_start + col / 8)
+                    .ok_or_else(|| Error::Other("VNC Tight 调色板数据不完整".into()))?;
+                ((byte >> (7 - (col % 8))) & 1) as usize
+            } else {
+                *indices
+                    .get(row_start + col)
+                    .ok_or_else(|| Error::Other("VNC Tight 调色板数据不完整".into()))?
+                    as usize
+            };
+            let color = *palette
+                .get(idx)
+                .ok_or_else(|| Error::Other("VNC Tight 调色板索引越界".into()))?;
+            let o = yy * fb_w as usize * 4 + xx * 4;
+            fb[o..o + 4].copy_from_slice(&color);
+        }
+    }
+    Ok(())
 }
 
 /// 一个已连接的 VNC 会话。
@@ -161,6 +673,10 @@ pub struct VncSession {
     /// Hextile 编码要求跨 tile 记住上一次的背景/前景色
     hex_last_bg: Option<[u8; 4]>,
     hex_last_fg: Option<[u8; 4]>,
+    /// ZRLE：整个连接共用一个 zlib 解压流（服务端在每个矩形结束后 flush，不重置流）
+    zrle: flate2::write::ZlibDecoder<Vec<u8>>,
+    /// Tight：整个连接共用 4 个独立的 zlib 流，压缩控制字节 bit0..3 可重置对应流
+    tight_streams: [flate2::write::ZlibDecoder<Vec<u8>>; 4],
     /// 服务端最近一次 ServerCutText 的文本，等上层取走
     clipboard: Option<String>,
 }
@@ -301,6 +817,8 @@ impl VncSession {
             fb: vec![0u8; width as usize * height as usize * 4],
             hex_last_bg: None,
             hex_last_fg: None,
+            zrle: flate2::write::ZlibDecoder::new(Vec::new()),
+            tight_streams: std::array::from_fn(|_| flate2::write::ZlibDecoder::new(Vec::new())),
             clipboard: None,
         };
 
@@ -308,7 +826,7 @@ impl VncSession {
         session.set_pixel_format(PixelFormat::rgba32()).await?;
         session.pf = PixelFormat::rgba32();
 
-        // 声明支持的编码：Raw / CopyRect / Hextile / DesktopSize
+        // 声明支持的编码：Tight / ZRLE / Hextile / CopyRect / Raw / DesktopSize
         session.set_encodings().await?;
         Ok(session)
     }
@@ -324,7 +842,10 @@ impl VncSession {
 
     async fn set_encodings(&mut self) -> Result<()> {
         // 数值越靠前越优先
-        let encodings: [i32; 5] = [
+        let encodings: [i32; 8] = [
+            7,    // Tight（4 个会话级 zlib 流 + Copy/Palette/Gradient 过滤；不含 JPEG）
+            -260, // TightPNG：允许服务端在 Tight 矩形里用 PNG 压缩块
+            16,   // ZRLE（会话级 zlib 流 + 瓦片调色/RLE 压缩）
             5,    // Hextile
             1,    // CopyRect
             0,    // Raw
@@ -418,6 +939,8 @@ impl VncSession {
                     self.blit(sx, sy, x, y, w, h);
                 }
                 5 => self.read_hextile(x, y, w, h).await?,
+                16 => self.read_zrle(x, y, w, h).await?,
+                7 | -260 => self.read_tight(x, y, w, h).await?,
                 -223 => {
                     // DesktopSize：尺寸变了，重开缓冲
                     self.resize(w, h);
@@ -426,8 +949,8 @@ impl VncSession {
                 -224 => break, // LastRect
                 other => {
                     return Err(Error::Other(format!(
-                        "VNC 服务端用了未支持的编码 {other}；请把服务端编码改成 Raw/Hextile"
-                    )))
+                    "VNC 服务端用了未支持的编码 {other}；请把服务端编码改成 Raw/Hextile/ZRLE/Tight"
+                )))
                 }
             }
 
@@ -445,6 +968,249 @@ impl VncSession {
             self.blit_row(x, y as usize + dy, w, &row);
         }
         Ok(())
+    }
+
+    /// ZRLE：16 字节长度前缀 + 会话级 zlib 流，解压后是 64×64 瓦片。
+    /// 瓦片编码与 TRLE 相同（Raw / 纯色 / 调色板 / 纯 RLE / 调色板 RLE），
+    /// 但不允许复用上一个瓦片的调色板（子编码 127/129 在 ZRLE 中非法）。
+    async fn read_zrle(&mut self, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let len = self.stream.read_u32().await? as usize;
+        if len > 64 * 1024 * 1024 {
+            return Err(Error::Other(format!(
+                "VNC ZRLE 压缩块异常过大（{len} 字节）"
+            )));
+        }
+        let mut compressed = vec![0u8; len];
+        self.stream.read_exact(&mut compressed).await?;
+        // 解码器保留 zlib 状态供下一个 ZRLE 矩形继续使用
+        let data = inflate_zrle(&mut self.zrle, &compressed)?;
+        decode_zrle_into(
+            &self.pf,
+            &mut self.fb,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            &data,
+        )
+    }
+
+    /// Tight：每个矩形开头一个压缩控制字节。
+    /// - bit0..3：重置对应的会话级 zlib 流（Fill/JPEG 也要处理重置）
+    /// - bit7=0：基础压缩，bit5..4 选流号，bit6 表示是否读取过滤类型字节
+    /// - bit7=1：高半字节 0x8=Fill，0x9=JPEG（暂不支持），0xA/0xE=无 zlib 基础压缩
+    async fn read_tight(&mut self, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let ctl = self.stream.read_u8().await?;
+        for (bit, dec) in self.tight_streams.iter_mut().enumerate() {
+            if ctl & (1 << bit) != 0 {
+                *dec = flate2::write::ZlibDecoder::new(Vec::new());
+            }
+        }
+        if ctl & 0x80 != 0 {
+            let kind = (ctl >> 4) & 0x07;
+            let filter_flag = ctl & 0x40 != 0;
+            match kind {
+                0 => {
+                    // FillCompression：一个 TPIXEL 填满整个矩形
+                    let n = tight_tpixel_len(&self.pf);
+                    let mut px = vec![0u8; n];
+                    self.stream.read_exact(&mut px).await?;
+                    let color = decode_tpixel(&self.pf, &px);
+                    self.fill_rect(x, y, w, h, color);
+                    Ok(())
+                }
+                1 => Err(Error::Other(
+                    "VNC Tight 服务端发来了 JPEG 压缩画面，本客户端不支持 JPEG；请改用 ZRLE/Hextile"
+                        .into(),
+                )),
+                2 => {
+                    if filter_flag {
+                        return Err(Error::Other(
+                            "VNC TightPNG 压缩块不接受 Tight 过滤器".into(),
+                        ));
+                    }
+                    self.read_tight_png(x, y, w, h).await
+                }
+                other => Err(Error::Other(format!(
+                    "VNC Tight 压缩控制字节无效（{ctl:#04x}，kind={other}）"
+                ))),
+            }
+        } else {
+            let stream_id = ((ctl >> 4) & 0x03) as usize;
+            let filter_flag = ctl & 0x40 != 0;
+            self.read_tight_basic(x, y, w, h, stream_id, filter_flag, true)
+                .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_tight_basic(
+        &mut self,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        stream_id: usize,
+        filter_flag: bool,
+        use_zlib: bool,
+    ) -> Result<()> {
+        if w > 2048 {
+            return Err(Error::Other(format!("VNC Tight 矩形宽度超过 2048（{w}）")));
+        }
+        let filter = if filter_flag {
+            self.stream.read_u8().await?
+        } else {
+            0
+        };
+        let tpx = tight_tpixel_len(&self.pf);
+        match filter {
+            0 => {
+                let raw_size = w as usize * tpx * h as usize;
+                let data = self
+                    .read_tight_payload(raw_size, use_zlib, stream_id)
+                    .await?;
+                tight_blit_pixels(
+                    &mut self.fb,
+                    self.width,
+                    self.height,
+                    &self.pf,
+                    x,
+                    y,
+                    w,
+                    h,
+                    &data,
+                );
+                Ok(())
+            }
+            1 => {
+                let count = self.stream.read_u8().await? as usize + 1;
+                let mut palette = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut px = vec![0u8; tpx];
+                    self.stream.read_exact(&mut px).await?;
+                    palette.push(decode_tpixel(&self.pf, &px));
+                }
+                let bits = if count == 2 { 1u8 } else { 8u8 };
+                let row_bytes = if bits == 1 {
+                    (w as usize).div_ceil(8)
+                } else {
+                    w as usize
+                };
+                let raw_size = row_bytes * h as usize;
+                let data = self
+                    .read_tight_payload(raw_size, use_zlib, stream_id)
+                    .await?;
+                tight_blit_palette(
+                    &mut self.fb,
+                    self.width,
+                    self.height,
+                    x,
+                    y,
+                    w,
+                    h,
+                    &palette,
+                    bits,
+                    &data,
+                )
+            }
+            2 => {
+                if self.pf.bpp != 16 && self.pf.bpp != 32 {
+                    return Err(Error::Other(
+                        "VNC Tight 渐变过滤器只允许 16/32 位色深".into(),
+                    ));
+                }
+                let row_size = w as usize * tpx;
+                let raw_size = row_size * h as usize;
+                let mut data = self
+                    .read_tight_payload(raw_size, use_zlib, stream_id)
+                    .await?;
+                tight_reconstruct_gradient(&mut data, w as usize, h as usize, tpx)?;
+                tight_blit_pixels(
+                    &mut self.fb,
+                    self.width,
+                    self.height,
+                    &self.pf,
+                    x,
+                    y,
+                    w,
+                    h,
+                    &data,
+                );
+                Ok(())
+            }
+            other => Err(Error::Other(format!("VNC Tight 使用了未知过滤器 {other}"))),
+        }
+    }
+
+    /// TightPNG 压缩块：紧凑长度 + 完整 PNG 字节，PNG 覆盖整个矩形。
+    async fn read_tight_png(&mut self, x: u16, y: u16, w: u16, h: u16) -> Result<()> {
+        let len = self.read_tight_len().await?;
+        if len == 0 || len > 64 * 1024 * 1024 {
+            return Err(Error::Other(format!(
+                "VNC TightPNG 压缩块大小无效（{len} 字节）"
+            )));
+        }
+        let mut data = vec![0u8; len];
+        self.stream.read_exact(&mut data).await?;
+        let rgba = decode_tight_png(&data, w, h)?;
+        blit_rgba(&mut self.fb, self.width, self.height, x, y, w, h, &rgba);
+        Ok(())
+    }
+
+    /// 读取 Tight 的紧凑长度（1~3 字节，每字节 7 位小端分组，第三字节用满 8 位）。
+    async fn read_tight_len(&mut self) -> Result<usize> {
+        let b0 = self.stream.read_u8().await?;
+        if b0 & 0x80 == 0 {
+            return Ok(b0 as usize);
+        }
+        let b1 = self.stream.read_u8().await?;
+        if b1 & 0x80 == 0 {
+            return Ok(((b0 & 0x7f) as usize) | (((b1 & 0x7f) as usize) << 7));
+        }
+        let b2 = self.stream.read_u8().await?;
+        Ok(((b0 & 0x7f) as usize) | (((b1 & 0x7f) as usize) << 7) | ((b2 as usize) << 14))
+    }
+
+    /// 读取一块 Tight 基础压缩数据：过滤后原始大小 <12 时不压缩也不带长度；
+    /// 否则先读紧凑长度，再读压缩块（无 zlib 模式则是原始过滤字节）。
+    async fn read_tight_payload(
+        &mut self,
+        raw_size: usize,
+        use_zlib: bool,
+        stream_id: usize,
+    ) -> Result<Vec<u8>> {
+        if raw_size > 256 * 1024 * 1024 {
+            return Err(Error::Other(format!(
+                "VNC Tight 矩形异常过大（过滤后 {raw_size} 字节）"
+            )));
+        }
+        if raw_size < 12 {
+            let mut raw = vec![0u8; raw_size];
+            self.stream.read_exact(&mut raw).await?;
+            return Ok(raw);
+        }
+        let len = self.read_tight_len().await?;
+        if len > 64 * 1024 * 1024 {
+            return Err(Error::Other(format!(
+                "VNC Tight 压缩块异常过大（{len} 字节）"
+            )));
+        }
+        let mut compressed = vec![0u8; len];
+        self.stream.read_exact(&mut compressed).await?;
+        let data = if use_zlib {
+            inflate_tight(&mut self.tight_streams[stream_id], &compressed)?
+        } else {
+            compressed
+        };
+        if data.len() < raw_size {
+            return Err(Error::Other(format!(
+                "VNC Tight 数据长度不足：需要 {raw_size} 字节，实际 {} 字节",
+                data.len()
+            )));
+        }
+        Ok(data[..raw_size].to_vec())
     }
 
     /// Hextile：16×16 的瓦片，每个瓦片自带子编码。比 Raw 省 50%~80% 带宽。
@@ -801,6 +1567,317 @@ mod tests {
         assert_eq!(&msg[..4], &[6, 0, 0, 0]);
         assert_eq!(&msg[4..8], &2u32.to_be_bytes());
         assert_eq!(&msg[8..], b"hi");
+    }
+
+    #[test]
+    fn zrle_solid_and_raw_tiles() {
+        let pf = PixelFormat::rgba32();
+        let mut fb = vec![0u8; 4 * 4 * 4];
+        // 1×1 纯色瓦片（蓝）：sub=1 + CPIXEL(3 字节 little-endian: B,G,R)
+        decode_zrle_into(&pf, &mut fb, 4, 4, 0, 0, 4, 4, &[1, 255, 0, 0]).unwrap();
+        assert_eq!(&fb[0..4], &[0, 0, 255, 255]);
+        // 2×1 raw 瓦片：红、绿
+        decode_zrle_into(&pf, &mut fb, 4, 4, 1, 2, 2, 1, &[0, 0, 0, 255, 0, 255, 0]).unwrap();
+        let o = (2 * 4 + 1) * 4;
+        assert_eq!(&fb[o..o + 4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[o + 4..o + 8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn zrle_packed_palette_pads_rows() {
+        let pf = PixelFormat::rgba32();
+        let mut fb = [0u8; 4 * 2 * 4];
+        // 3×2 瓦片，2 色调色板（红/绿），每行 3 bit + 补齐到 1 字节
+        // 行1 索引 0,1,0 => 010_00000 = 0x40；行2 索引 1,1,0 => 110_00000 = 0xC0
+        let data = [2, 0, 0, 255, 0, 255, 0, 0x40, 0xC0];
+        decode_zrle_into(&pf, &mut fb, 4, 2, 0, 0, 3, 2, &data).unwrap();
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&fb[8..12], &[255, 0, 0, 255]);
+        let row2 = 4 * 4;
+        assert_eq!(&fb[row2..row2 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&fb[row2 + 4..row2 + 8], &[0, 255, 0, 255]);
+        assert_eq!(&fb[row2 + 8..row2 + 12], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn zrle_plain_rle_and_palette_rle() {
+        let pf = PixelFormat::rgba32();
+        let mut fb = vec![0u8; 4 * 4 * 4];
+        // 纯 RLE：红×3（长度 2），绿×1（长度 0）
+        let data = [128, 0, 0, 255, 2, 0, 255, 0, 0];
+        decode_zrle_into(&pf, &mut fb, 4, 4, 0, 0, 4, 1, &data).unwrap();
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&fb[12..16], &[0, 255, 0, 255]);
+        // 调色板 RLE（sub=130 → 2 色：红/蓝）：索引 0 带长度 2 => 红×3，再索引 1 => 蓝
+        let data = [130, 0, 0, 255, 255, 0, 0, 128, 2, 1];
+        let mut fb2 = vec![0u8; 4 * 4];
+        decode_zrle_into(&pf, &mut fb2, 4, 1, 0, 0, 4, 1, &data).unwrap();
+        assert_eq!(&fb2[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb2[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&fb2[12..16], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn zrle_rejects_reused_palette_and_truncated_data() {
+        let pf = PixelFormat::rgba32();
+        let mut fb = vec![0u8; 4];
+        assert!(decode_zrle_into(&pf, &mut fb, 1, 1, 0, 0, 1, 1, &[127]).is_err());
+        assert!(decode_zrle_into(&pf, &mut fb, 1, 1, 0, 0, 1, 1, &[1, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn zrle_zlib_stream_continues_across_rectangles() {
+        use std::io::Write as _;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&[1, 0, 0, 255]).unwrap(); // 纯红 1×1
+        enc.flush().unwrap();
+        let first = std::mem::take(enc.get_mut());
+        enc.write_all(&[1, 0, 255, 0]).unwrap(); // 纯绿 1×1
+        enc.flush().unwrap();
+        let second = std::mem::take(enc.get_mut());
+        let mut dec = flate2::write::ZlibDecoder::new(Vec::new());
+        let pf = PixelFormat::rgba32();
+        let mut fb = vec![0u8; 4];
+        let d1 = inflate_zrle(&mut dec, &first).unwrap();
+        decode_zrle_into(&pf, &mut fb, 1, 1, 0, 0, 1, 1, &d1).unwrap();
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        let d2 = inflate_zrle(&mut dec, &second).unwrap();
+        decode_zrle_into(&pf, &mut fb, 1, 1, 0, 0, 1, 1, &d2).unwrap();
+        assert_eq!(&fb[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[tokio::test]
+    async fn tight_framed_rectangles_decode_over_stream() {
+        use std::io::Write as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        fn compact(mut n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.push((n & 0x7f) as u8);
+            n >>= 7;
+            if n > 0 {
+                out[0] |= 0x80;
+                out.push((n & 0x7f) as u8);
+                n >>= 7;
+                if n > 0 {
+                    out[1] |= 0x80;
+                    out.push((n & 0xff) as u8);
+                }
+            }
+            out
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut wire = Vec::new();
+        // 1) Fill 红色 4×1
+        wire.extend_from_slice(&[0x80, 255, 0, 0]);
+        // 2) CopyFilter 1×2，原始 6 字节（<12 不压缩）
+        wire.push(0x00);
+        wire.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        // 3) PaletteFilter 3×1，2 色（红/绿），索引 0,1,0 => 0x40
+        wire.extend_from_slice(&[0x40, 1, 1]);
+        wire.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        wire.push(0x40);
+        // 4) Zlib CopyFilter 2×2（12 字节触发压缩），同一流连续两块
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let rect1 = [255u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0];
+        enc.write_all(&rect1).unwrap();
+        enc.flush().unwrap();
+        let block = std::mem::take(enc.get_mut());
+        wire.push(0x00);
+        wire.extend_from_slice(&compact(block.len()));
+        wire.extend_from_slice(&block);
+        let rect2 = [0u8, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255];
+        enc.write_all(&rect2).unwrap();
+        enc.flush().unwrap();
+        let block2 = std::mem::take(enc.get_mut());
+        wire.push(0x00);
+        wire.extend_from_slice(&compact(block2.len()));
+        wire.extend_from_slice(&block2);
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(&wire).await.unwrap();
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut session = VncSession {
+            stream,
+            width: 4,
+            height: 4,
+            name: String::new(),
+            pf: PixelFormat::rgba32(),
+            fb: vec![0u8; 4 * 4 * 4],
+            hex_last_bg: None,
+            hex_last_fg: None,
+            zrle: flate2::write::ZlibDecoder::new(Vec::new()),
+            tight_streams: std::array::from_fn(|_| flate2::write::ZlibDecoder::new(Vec::new())),
+            clipboard: None,
+        };
+        session.read_tight(0, 0, 4, 1).await.unwrap();
+        assert_eq!(&session.fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&session.fb[12..16], &[255, 0, 0, 255]);
+        session.read_tight(0, 1, 1, 2).await.unwrap();
+        let o = 4 * 4;
+        assert_eq!(&session.fb[o..o + 4], &[255, 0, 0, 255]);
+        assert_eq!(&session.fb[o + 16..o + 20], &[0, 255, 0, 255]);
+        session.read_tight(0, 3, 3, 1).await.unwrap();
+        let o = 3 * 4 * 4;
+        assert_eq!(&session.fb[o..o + 4], &[255, 0, 0, 255]);
+        assert_eq!(&session.fb[o + 4..o + 8], &[0, 255, 0, 255]);
+        assert_eq!(&session.fb[o + 8..o + 12], &[255, 0, 0, 255]);
+        session.read_tight(2, 0, 2, 2).await.unwrap();
+        assert_eq!(&session.fb[2 * 4..2 * 4 + 4], &[255, 0, 0, 255]);
+        assert_eq!(&session.fb[6 * 4..6 * 4 + 4], &[0, 255, 0, 255]);
+        session.read_tight(2, 2, 2, 2).await.unwrap();
+        assert_eq!(&session.fb[10 * 4..10 * 4 + 4], &[0, 0, 255, 255]);
+        assert_eq!(&session.fb[15 * 4..15 * 4 + 4], &[0, 255, 255, 255]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tight_rejects_jpeg_and_bad_control() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(&[0x90, 0xA0]).await.unwrap();
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut session = VncSession {
+            stream,
+            width: 1,
+            height: 1,
+            name: String::new(),
+            pf: PixelFormat::rgba32(),
+            fb: vec![0u8; 4],
+            hex_last_bg: None,
+            hex_last_fg: None,
+            zrle: flate2::write::ZlibDecoder::new(Vec::new()),
+            tight_streams: std::array::from_fn(|_| flate2::write::ZlibDecoder::new(Vec::new())),
+            clipboard: None,
+        };
+        assert!(session.read_tight(0, 0, 1, 1).await.is_err());
+        // 控制字 0xF0 是未定义类型
+        assert!(session.read_tight(0, 0, 1, 1).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn tight_png_decodes_rgb_and_rejects_mismatch() {
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 0, 255, 0]).unwrap();
+        }
+        let rgba = decode_tight_png(&buf, 2, 1).unwrap();
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        assert!(decode_tight_png(&buf, 1, 1).is_err());
+
+        let mut fb = vec![0u8; 4 * 2 * 4];
+        blit_rgba(&mut fb, 4, 2, 1, 0, 2, 1, &rgba);
+        assert_eq!(&fb[4..12], &[255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn tight_compact_lengths_decode() {
+        let mut pos = 0;
+        assert_eq!(tight_compact_len(&[0x05], &mut pos).unwrap(), 5);
+        let mut pos = 0;
+        // 10000 = 0x90 0x4E（RFC 示例）
+        assert_eq!(tight_compact_len(&[0x90, 0x4e], &mut pos).unwrap(), 10000);
+        let mut pos = 0;
+        assert_eq!(
+            tight_compact_len(&[0x81, 0x80, 0x01], &mut pos).unwrap(),
+            1 | (1 << 14)
+        );
+        let mut pos = 0;
+        assert!(tight_compact_len(&[0x81], &mut pos).is_err());
+    }
+
+    #[test]
+    fn tight_fill_and_copy_filters() {
+        let pf = PixelFormat::rgba32();
+        // Fill：一个 3 字节 TPIXEL 填满 2×1 矩形（红）
+        let mut fb = [0u8; 4 * 2 * 4];
+        let s = [0x80u8, 255, 0, 0];
+        // 直接验证辅助路径
+        let color = decode_tpixel(&pf, &s[1..4]);
+        fb[0..4].copy_from_slice(&color);
+        fb[4..8].copy_from_slice(&color);
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[4..8], &[255, 0, 0, 255]);
+        // CopyFilter，1×2 共 6 字节 <12：红、绿原始 TPIXEL 无压缩
+        let data = [255, 0, 0, 0, 255, 0];
+        let mut fb2 = [0u8; 4 * 2 * 4];
+        tight_blit_pixels(&mut fb2, 4, 2, &pf, 0, 0, 1, 2, &data);
+        assert_eq!(&fb2[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb2[16..20], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn tight_palette_filters() {
+        let mut fb = [0u8; 4 * 2 * 4];
+        // 2 色调色板（红/绿），3×2，每行 3bit 补齐到 1 字节
+        // 行1: 0,1,0 => 010_00000 = 0x40；行2: 1,1,0 => 110_00000 = 0xC0
+        let pal = [[255, 0, 0, 255], [0, 255, 0, 255]];
+        tight_blit_palette(&mut fb, 4, 2, 0, 0, 3, 2, &pal, 1, &[0x40, 0xC0]).unwrap();
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&fb[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&fb[16..20], &[0, 255, 0, 255]);
+        assert_eq!(&fb[20..24], &[0, 255, 0, 255]);
+        assert_eq!(&fb[24..28], &[255, 0, 0, 255]);
+        assert!(tight_blit_palette(&mut fb, 4, 2, 0, 0, 3, 2, &pal, 1, &[0x40]).is_err());
+        // 3 色（>2）用 8 位索引
+        let pal3 = [[0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]];
+        let mut fb2 = vec![0u8; 4];
+        tight_blit_palette(&mut fb2, 1, 1, 0, 0, 1, 1, &pal3, 8, &[2]).unwrap();
+        assert_eq!(&fb2[0..4], &[0, 0, 255, 255]);
+        assert!(tight_blit_palette(&mut fb2, 1, 1, 0, 0, 1, 1, &pal3, 8, &[3]).is_err());
+    }
+
+    #[test]
+    fn tight_gradient_filter_reconstructs() {
+        // 2×1：第一个像素红（增量 255,0,0），第二个像素红（预测=左=红，增量 0,0,0）
+        let mut data = [255u8, 0, 0, 0, 0, 0];
+        tight_reconstruct_gradient(&mut data, 2, 1, 3).unwrap();
+        assert_eq!(&data[0..3], &[255, 0, 0]);
+        assert_eq!(&data[3..6], &[255, 0, 0]);
+        let pf = PixelFormat::rgba32();
+        let mut fb = vec![0u8; 2 * 4];
+        tight_blit_pixels(&mut fb, 2, 1, &pf, 0, 0, 2, 1, &data);
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&fb[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn tight_zlib_stream_continues_across_rectangles() {
+        use std::io::Write as _;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&[255, 0, 0]).unwrap(); // 1×1 红
+        enc.flush().unwrap();
+        let first = std::mem::take(enc.get_mut());
+        enc.write_all(&[0, 255, 0]).unwrap(); // 1×1 绿
+        enc.flush().unwrap();
+        let second = std::mem::take(enc.get_mut());
+        let mut dec = flate2::write::ZlibDecoder::new(Vec::new());
+        assert_eq!(
+            inflate_tight(&mut dec, &first).unwrap(),
+            vec![255, 0, 0][..]
+        );
+        assert_eq!(
+            inflate_tight(&mut dec, &second).unwrap(),
+            vec![0, 255, 0][..]
+        );
     }
 }
 

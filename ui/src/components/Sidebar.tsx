@@ -42,6 +42,9 @@ interface Props {
   /** 打开运维工具（批量执行 / 监控 / 隧道） */
   onOps: () => void;
   opsOpen: boolean;
+  /** 打开远程协助（共享本机屏幕 / 连接另一台电脑） */
+  onRemote: () => void;
+  remoteOpen: boolean;
   /** 侧栏是否收起（只留图标） */
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -128,6 +131,8 @@ export default function Sidebar({
   marketOpen,
   onOps,
   opsOpen,
+  onRemote,
+  remoteOpen,
   collapsed,
   onToggleCollapse,
   onBatchExec,
@@ -426,6 +431,15 @@ export default function Sidebar({
           </div>
         ))}
       </div>
+
+      <button
+        className={`market-entry ${remoteOpen ? "on" : ""}`}
+        onClick={onRemote}
+        title={t("远程协助：共享本机屏幕或连接另一台电脑")}
+      >
+        <IconDesktop size={14} />
+        {!collapsed && <span>{t("远程协助")}</span>}
+      </button>
 
       <button
         className={`market-entry ${opsOpen ? "on" : ""}`}

@@ -47,6 +47,13 @@ export const IconArrowLeft = (p: IconProps) => (
   </Svg>
 );
 
+/** 前进下一页 */
+export const IconArrowRight = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3.5 8h9M12.5 8l-4-4M12.5 8l-4 4" />
+  </Svg>
+);
+
 /** 刷新 */
 export const IconRefresh = (p: IconProps) => (
   <Svg {...p}>

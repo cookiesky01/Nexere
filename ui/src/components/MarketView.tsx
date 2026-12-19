@@ -824,6 +824,8 @@ export default function MarketView({
  * Tauri 里用独立 WebviewWindow：比系统浏览器干净（没有地址栏、能记住尺寸），
  * 关窗口时顺手释放隧道，不留后台监听。网页版（开发预览）退化成新标签页。
  */
+let appWindowSeq = 0;
+
 async function openWindow(
   url: string,
   title: string,
@@ -836,7 +838,7 @@ async function openWindow(
     return { win };
   }
   const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-  const label = `app-${Date.now().toString(36)}`;
+  const label = `app-${Date.now().toString(36)}-${++appWindowSeq}`;
   const w = new WebviewWindow(label, {
     url,
     title,
@@ -845,6 +847,9 @@ async function openWindow(
     minWidth: 720,
     minHeight: 520,
     resizable: true,
+    // 这些是远端应用的网页（如 DeepSeek Harness）：关掉 Tauri 的原生文件拖放拦截，
+    // 让页面自己收到 HTML5 拖拽事件，拖入文件才能落到网页编辑器/输入框里。
+    dragDropEnabled: false,
   });
   w.once("tauri://error", () => {
     // 建窗口失败（比如权限没给）就退回系统浏览器，功能不能丢；

@@ -113,7 +113,7 @@ function BatchPanel({
         list.push(item);
         pendingItems.current.set(item.jobId, list);
       }
-    }).then((u) => (un1 = u));
+    }).then((u) => (alive ? (un1 = u) : u()));
     api.onBatchDone((d) => {
       if (!alive) return;
       if (d.jobId === jobRef.current) {
@@ -124,7 +124,7 @@ function BatchPanel({
       if (startingRef.current && !jobRef.current) {
         pendingDone.current.set(d.jobId, d);
       }
-    }).then((u) => (un2 = u));
+    }).then((u) => (alive ? (un2 = u) : u()));
     return () => {
       alive = false;
       un1?.();

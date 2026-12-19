@@ -46,6 +46,34 @@ struct Tunnel {
     handle: ForwardHandle,
 }
 
+impl OpsState {
+    /// 停止本地转发并摘除记录；行锁不跨 `await`。
+    ///
+    /// `host_id` 为 `None` 时停止全部（锁库/导入凭据库用），
+    /// 指定主机时只清理该主机的转发（修改/删除主机用）。
+    pub async fn stop_tunnels(&self, host_id: Option<&str>) {
+        let handles: Vec<ForwardHandle> = {
+            let mut map = self.tunnels.lock().await;
+            match host_id {
+                Some(hid) => {
+                    let ids: Vec<String> = map
+                        .iter()
+                        .filter(|(_, t)| t.info.host_id == hid)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    ids.into_iter()
+                        .filter_map(|id| map.remove(&id).map(|t| t.handle))
+                        .collect()
+                }
+                None => map.drain().map(|(_, t)| t.handle).collect(),
+            }
+        };
+        for h in handles {
+            h.stop().await;
+        }
+    }
+}
+
 /// 单条转发的展示信息（前端列表直接用）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +163,10 @@ pub async fn batch_exec(
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let ops = app.state::<OpsState>();
-        ops.batches.lock().await.insert(job_id.clone(), cancel.clone());
+        ops.batches
+            .lock()
+            .await
+            .insert(job_id.clone(), cancel.clone());
     }
 
     let total = host_ids.len();
@@ -495,10 +526,7 @@ fn parse_metrics(raw: &str) -> Metrics {
 /// 网络速率需要两次采样，所以第一次调用返回 0，之后每次返回
 /// 相对上一次的瞬时速率——这也是 `ops.net_samples` 的用途。
 #[tauri::command]
-pub async fn sys_metrics(
-    app: AppHandle,
-    host_id: String,
-) -> Result<Metrics, String> {
+pub async fn sys_metrics(app: AppHandle, host_id: String) -> Result<Metrics, String> {
     let client = {
         let st = app.state::<AppState>();
         ensure_client(&st, &host_id).await?
@@ -513,10 +541,7 @@ pub async fn sys_metrics(
     }
     if m.os != "Linux" {
         // macOS / BSD / Windows 的 /proc 不存在，脚本采不到东西
-        m.raw = format!(
-            "{} 上暂不支持结构化采集，仅显示基础信息。",
-            m.os
-        );
+        m.raw = format!("{} 上暂不支持结构化采集，仅显示基础信息。", m.os);
         return Ok(m);
     }
 
@@ -524,7 +549,10 @@ pub async fn sys_metrics(
     {
         let ops = app.state::<OpsState>();
         let mut map = ops.net_samples.lock().await;
-        let prev = map.insert(host_id.clone(), (m.net_rx_total, m.net_tx_total, Instant::now()));
+        let prev = map.insert(
+            host_id.clone(),
+            (m.net_rx_total, m.net_tx_total, Instant::now()),
+        );
         if let Some((rx0, tx0, t0)) = prev {
             let dt = t0.elapsed().as_secs_f64();
             if dt > 0.2 {
@@ -551,7 +579,9 @@ pub async fn tunnel_start(
 ) -> Result<TunnelInfo, String> {
     if bind_port < 1024 && bind_port != 0 {
         // 1024 以下要 root，普通用户绑不上，提前说清楚
-        return Err(format!("端口 {bind_port} 需要管理员权限，换一个 1024 以上的端口"));
+        return Err(format!(
+            "端口 {bind_port} 需要管理员权限，换一个 1024 以上的端口"
+        ));
     }
     if bind_port == 0 {
         return Err("请指定本地端口（1024–65535）".into());
@@ -592,10 +622,13 @@ pub async fn tunnel_start(
     };
 
     let ops = app.state::<OpsState>();
-    ops.tunnels
-        .lock()
-        .await
-        .insert(info.id.clone(), Tunnel { info: info.clone(), handle });
+    ops.tunnels.lock().await.insert(
+        info.id.clone(),
+        Tunnel {
+            info: info.clone(),
+            handle,
+        },
+    );
 
     Ok(info)
 }
@@ -783,11 +816,7 @@ pub async fn ssh_push_key(
     let existing = match sftp.read_file(&auth).await {
         Ok(v) => v,
         Err(e) if e.is_not_found() => Vec::new(),
-        Err(e) => {
-            return Err(format!(
-                "读取 {auth} 失败，已中止以免覆盖原有公钥：{e}"
-            ))
-        }
+        Err(e) => return Err(format!("读取 {auth} 失败，已中止以免覆盖原有公钥：{e}")),
     };
     let text = String::from_utf8(existing)
         .map_err(|_| format!("{auth} 不是合法的 UTF-8 文本，已中止以免破坏原有内容"))?;
@@ -863,11 +892,7 @@ fn expand_local_path(p: &str) -> Result<std::path::PathBuf, String> {
         let home = nexere_core::home_dir()
             .or_else(|| home_dir().ok())
             .ok_or_else(|| "找不到用户主目录".to_string())?;
-        return Ok(if p == "~" {
-            home
-        } else {
-            home.join(&p[2..])
-        });
+        return Ok(if p == "~" { home } else { home.join(&p[2..]) });
     }
     Ok(std::path::PathBuf::from(p))
 }
@@ -933,7 +958,19 @@ pub async fn vault_import(
 
     // 与 lock_vault 共用同一套 teardown：清空内存凭据库并断开所有用旧库建立的会话。
     // 这样导入后必须重新解锁，界面上的旧主机/会话也不会残留。
-    crate::teardown(&app.state::<AppState>(), &rdp, &serial, &telnet).await;
+    let ops = app.state::<crate::ops::OpsState>();
+    let market = app.state::<crate::market::MarketState>();
+    let inspect = app.state::<std::sync::Arc<crate::ext::InspectState>>();
+    crate::teardown(
+        &app.state::<AppState>(),
+        &rdp,
+        &serial,
+        &telnet,
+        &ops,
+        &market,
+        inspect.inner().as_ref(),
+    )
+    .await;
 
     if backup.is_empty() {
         Ok("导入完成，已锁定当前会话，请重新解锁凭据库".into())
@@ -1037,10 +1074,7 @@ __K_PROC__
             key_blob(&format!("from=\"10.0.0.1\",no-pty ssh-rsa {blob} comment")),
             Some(blob)
         );
-        assert_eq!(
-            key_blob(&format!("ecdsa-sha2-nistp256 {blob}")),
-            Some(blob)
-        );
+        assert_eq!(key_blob(&format!("ecdsa-sha2-nistp256 {blob}")), Some(blob));
         assert_eq!(
             key_blob(&format!("sk-ssh-ed25519@openssh.com {blob}")),
             Some(blob)
@@ -1072,7 +1106,8 @@ __K_PROC__
         assert!(home.is_absolute(), "~ 应展开为绝对路径");
         let nested = expand_local_path("~/nexere-backup.nxr").expect("nested tilde should resolve");
         assert_eq!(nested, home.join("nexere-backup.nxr"));
-        let win_style = expand_local_path("~\\nexere-backup.nxr").expect("windows tilde should resolve");
+        let win_style =
+            expand_local_path("~\\nexere-backup.nxr").expect("windows tilde should resolve");
         assert_eq!(win_style, home.join("nexere-backup.nxr"));
         let custom = expand_local_path(" C:\\backup\\nexere.nxr ").expect("plain path");
         assert_eq!(custom, std::path::PathBuf::from("C:\\backup\\nexere.nxr"));

@@ -137,6 +137,7 @@ pub async fn serial_open(
 fn read_loop(mut port: Box<dyn SerialPort>, app: AppHandle, sid: String, stop: Arc<AtomicBool>) {
     let mut decoder = Utf8Stream::new();
     let mut buf = [0u8; 4096];
+    let mut exit_reason = String::new();
 
     while !stop.load(Ordering::Relaxed) {
         match port.read(&mut buf) {
@@ -160,6 +161,7 @@ fn read_loop(mut port: Box<dyn SerialPort>, app: AppHandle, sid: String, stop: A
                     &format!("ssh://data/{sid}"),
                     format!("\r\n\x1b[31m串口读取中断：{e}\x1b[0m\r\n"),
                 );
+                exit_reason = format!("串口读取中断：{e}");
                 break;
             }
         }
@@ -169,7 +171,14 @@ fn read_loop(mut port: Box<dyn SerialPort>, app: AppHandle, sid: String, stop: A
     if !tail.is_empty() {
         let _ = app.emit(&format!("ssh://data/{sid}"), &tail);
     }
-    let _ = app.emit(&format!("ssh://exit/{sid}"), ());
+    if exit_reason.is_empty() {
+        exit_reason = if stop.load(Ordering::Relaxed) {
+            "串口会话已关闭".into()
+        } else {
+            "串口读取已结束".into()
+        };
+    }
+    let _ = app.emit(&format!("ssh://exit/{sid}"), &exit_reason);
 }
 
 /// 往串口写数据（前端把按键字符原样送来）。
@@ -212,8 +221,10 @@ pub async fn serial_config(
 
     let mut w = conn.write.lock().map_err(|_| "串口写锁已损坏")?;
     // 顺序有讲究：波特率最后设，避免中途以新速率跑在旧格式上
-    w.set_data_bits(data_bits_of(spec.data_bits)).map_err(to_s)?;
-    w.set_stop_bits(stop_bits_of(spec.stop_bits)).map_err(to_s)?;
+    w.set_data_bits(data_bits_of(spec.data_bits))
+        .map_err(to_s)?;
+    w.set_stop_bits(stop_bits_of(spec.stop_bits))
+        .map_err(to_s)?;
     w.set_parity(parity_of(&spec.parity)).map_err(to_s)?;
     w.set_flow_control(flow_of(&spec.flow)).map_err(to_s)?;
     w.set_baud_rate(spec.baud).map_err(to_s)?;

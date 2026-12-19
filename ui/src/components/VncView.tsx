@@ -103,6 +103,8 @@ export default function VncView({ hostId, onError }: Props) {
   const infoRef = useRef<VncInfo | null>(null);
   const runRef = useRef(0);
   const maskRef = useRef(0);
+  /** 最后一次指针坐标：失焦/离开时在原位抬起按键，不能把远端鼠标跳回左上角 */
+  const pointerRef = useRef<[number, number]>([0, 0]);
   /** 当前按下的 keysym，失焦/离开画面时统一抬起，避免远端卡键 */
   const pressedRef = useRef<Set<number>>(new Set());
   // 回调放 ref：父组件重渲染不能导致重连（重连会清空远端画面）
@@ -269,12 +271,16 @@ export default function VncView({ hostId, onError }: Props) {
 
   const releaseInput = () => {
     const id = infoRef.current?.id;
+    const hadButtons = maskRef.current !== 0;
     maskRef.current = 0;
     if (id) {
       for (const ks of pressedRef.current) {
         void api.vncKey(id, ks, false).catch(() => {});
       }
-      void api.vncPointer(id, 0, 0, 0).catch(() => {});
+      if (hadButtons) {
+        const [x, y] = pointerRef.current;
+        void api.vncPointer(id, x, y, 0).catch(() => {});
+      }
     }
     pressedRef.current.clear();
   };
@@ -332,6 +338,19 @@ export default function VncView({ hostId, onError }: Props) {
       const text = await readClipboard();
       if (!text) return;
       await api.vncCutText(id, text);
+      // VNC 的 CutText 只是把文本放进远端的剪贴板，不会自动粘贴到当前窗口；
+      // 再补发一次 Ctrl+V 按键序列，用户才能像本地一样直接粘贴。
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const ctrl = 0xffe3;
+      const v = 0x0076;
+      for (const [ks, down] of [
+        [ctrl, true],
+        [v, true],
+        [v, false],
+        [ctrl, false],
+      ] as [number, boolean][]) {
+        await api.vncKey(id, ks, down).catch(() => {});
+      }
       setClipNote(t("已发送本地剪贴板"));
     } catch {
       setClipNote(t("系统不允许读剪贴板，请在远端窗口里手动输入"));
@@ -365,6 +384,7 @@ export default function VncView({ hostId, onError }: Props) {
     const id = infoRef.current?.id;
     const p = toRemote(e);
     if (!id || !p) return;
+    pointerRef.current = p;
     void api.vncPointer(id, p[0], p[1], mask).catch(() => {});
   };
 
@@ -463,6 +483,9 @@ export default function VncView({ hostId, onError }: Props) {
             }, 30);
           }}
           onKeyDown={(e) => {
+            // 焦点在远端画面里时，所有按键都归远端会话：不冒泡到窗口的全局快捷键
+            // （否则 Ctrl+W/L/N/K、? 会被 App 拦走，关标签/锁屏/开弹窗）
+            e.stopPropagation();
             // 这些组合留给应用本身，不要在远端触发浏览器行为
             if (e.key === "F5" || e.key === "F11" || e.key === "F12") e.preventDefault();
             if (e.ctrlKey && e.key.toLowerCase() === "r") e.preventDefault();
@@ -477,6 +500,7 @@ export default function VncView({ hostId, onError }: Props) {
             sendKey(e.nativeEvent, true);
           }}
           onKeyUp={(e) => {
+            e.stopPropagation();
             if (e.nativeEvent.isComposing) return;
             sendKey(e.nativeEvent, false);
           }}

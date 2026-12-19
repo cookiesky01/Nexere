@@ -17,12 +17,13 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
 use nexere_core::transfer::{download_file, upload_file, Progress};
 use nexere_core::{
-    ConflictPolicy, TreeProgress,
-    ChannelMsg, ConnectOptions, Host, RemoteEntry, SftpClient, ShellWriter, SshClient,
+    ChannelMsg, ConflictPolicy, ConnectOptions, Host, RemoteEntry, SftpClient, ShellWriter,
+    SshClient, TreeProgress,
 };
 use nexere_vault::Vault;
 
@@ -31,14 +32,24 @@ mod commands_extra;
 mod ext;
 mod market;
 mod ops;
-mod rdp;
 mod pro;
-mod zmodem_shell;
+mod rdp;
+mod local_shell;
+mod remote;
 mod serial;
+mod single_instance;
 mod telnet;
+mod zmodem_shell;
 use commands_extra::*;
 
 // ------------------------------------------------------------------ 运行时状态
+
+/// 一条 VNC 会话及其归属主机。修改/删除主机时要能按 host_id 精确关掉，
+/// 不能只按 session_id 存，否则旧主机删了 VNC 还能继续看。
+pub struct VncEntry {
+    pub host_id: String,
+    pub session: Arc<Mutex<nexere_core::VncSession>>,
+}
 
 /// 全局状态，由 Tauri 托管（`app.manage(AppState::default())`）。
 ///
@@ -52,10 +63,12 @@ pub struct AppState {
     clients: Mutex<HashMap<String, Arc<SshClient>>>,
     /// session_id -> 交互式 shell 的写半边
     shells: Mutex<HashMap<String, ShellWriter>>,
+    /// session_id -> 本地 PowerShell 伪终端（conpty）
+    local_shells: Mutex<HashMap<String, local_shell::LocalShell>>,
     /// host_id -> 已打开的 SFTP 会话
     sftps: Mutex<HashMap<String, SftpClient>>,
     /// vnc_session_id -> 远程桌面会话（每帧都要拿这把锁，粒度必须小）
-    vncs: Mutex<HashMap<String, Arc<Mutex<nexere_core::VncSession>>>>,
+    vncs: Mutex<HashMap<String, VncEntry>>,
     /// host_id -> 已登录的 FTP/FTPS 连接
     ftps: Mutex<HashMap<String, Arc<nexere_core::FtpClient>>>,
     /// 还没被前端订阅走的那段输出：session_id -> 文本（只留尾部 32KB）
@@ -65,12 +78,87 @@ pub struct AppState {
     /// 先攒着，前端订阅完成后调 `shell_backlog` 取一次；
     /// 取走后这张表里不再有该 key，后续输出只走事件，不会重复。
     backlog: Mutex<HashMap<String, String>>,
+    /// 正在进行的本机屏幕共享（远程协助被控端）
+    remote_share: Mutex<Option<nexere_remote::ShareHandle>>,
+    /// 正在进行的远程画面连接（远程协助控制端）
+    remote_controller: Mutex<Option<nexere_remote::Controller>>,
+    /// 串行化远程连接的建立与断开，避免并发 connect/disconnect 互相覆盖
+    remote_connect_lock: Mutex<()>,
 }
 
 /// 线程安全的会话 ID 生成器（时间无关，进程内单调递增）。
 pub(crate) fn next_session_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!("s{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "s{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+impl AppState {
+    /// 关闭 VNC 会话：`host_id` 为 `None` 时全部关闭，否则只关闭该主机。
+    pub(crate) async fn close_vncs(&self, host_id: Option<&str>) {
+        let sessions: Vec<Arc<Mutex<nexere_core::VncSession>>> = {
+            let mut map = self.vncs.lock().await;
+            match host_id {
+                Some(hid) => {
+                    let ids: Vec<String> = map
+                        .iter()
+                        .filter(|(_, e)| e.host_id == hid)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    ids.into_iter()
+                        .filter_map(|id| map.remove(&id))
+                        .map(|e| e.session)
+                        .collect()
+                }
+                None => map.drain().map(|(_, e)| e.session).collect(),
+            }
+        };
+        for s in sessions {
+            if let Ok(mut g) = s.try_lock() {
+                g.shutdown().await;
+            }
+        }
+    }
+
+    /// 关闭 FTP 连接：阻塞客户端 `quit` 扔进阻塞线程池执行。
+    pub(crate) async fn close_ftps(&self, host_id: Option<&str>) {
+        let clients: Vec<Arc<nexere_core::FtpClient>> = {
+            let mut map = self.ftps.lock().await;
+            match host_id {
+                Some(hid) => map.remove(hid).into_iter().collect(),
+                None => map.drain().map(|(_, c)| c).collect(),
+            }
+        };
+        for c in clients {
+            let _ = tokio::task::spawn_blocking(move || c.quit()).await;
+        }
+    }
+}
+
+/// 修改/删除主机后清掉这台主机的所有运行时资源，
+/// 避免旧密码/旧端口建立的会话在配置失效后继续可用。
+pub(crate) async fn purge_host_runtime(
+    state: &AppState,
+    rdp: &rdp::RdpState,
+    ops: &ops::OpsState,
+    market: &market::MarketState,
+    host_id: &str,
+) {
+    // 先停转发/隧道，再断开 SSH client，否则监听任务可能挂在已断开的 client 上。
+    ops.stop_tunnels(Some(host_id)).await;
+    market.stop_forwards(Some(host_id)).await;
+    rdp::close_host(rdp, host_id);
+    state.close_vncs(Some(host_id)).await;
+    state.close_ftps(Some(host_id)).await;
+    if let Some(s) = state.sftps.lock().await.remove(host_id) {
+        let _ = s.close().await;
+    }
+    if let Some(c) = state.clients.lock().await.remove(host_id) {
+        c.disconnect().await;
+    }
 }
 
 /// 把任何可 Display 的错误变成前端能直接展示的字符串。
@@ -94,7 +182,10 @@ pub(crate) async fn host_of(state: &AppState, host_id: &str) -> Result<Host, Str
 ///
 /// 这里刻意允许"并发建连时重复建一次"——代价是多握手一次，
 /// 换来的是不用在整个 await 期间持有锁（那会直接卡死整个应用）。
-pub(crate) async fn ensure_client(state: &AppState, host_id: &str) -> Result<Arc<SshClient>, String> {
+pub(crate) async fn ensure_client(
+    state: &AppState,
+    host_id: &str,
+) -> Result<Arc<SshClient>, String> {
     if let Some(c) = state.clients.lock().await.get(host_id).cloned() {
         return Ok(c);
     }
@@ -165,32 +256,33 @@ pub(crate) async fn teardown(
     rdp: &rdp::RdpState,
     serial: &serial::SerialState,
     telnet: &telnet::TelnetState,
+    ops: &ops::OpsState,
+    market: &market::MarketState,
+    inspect: &ext::InspectState,
 ) {
+    // 锁库/导入后，后台巡检和本地转发都必须停：巡检会每 15 秒继续重试失败，
+    // 转发句柄不 stop 的话即使 SSH client 断了本地端口也还占着。
+    inspect.cancel_all();
+    ops.stop_tunnels(None).await;
+    market.stop_forwards(None).await;
+    // 锁库后不应继续共享本机屏幕，也不应继续看/操作另一台电脑。
+    remote::stop_all(state).await;
+
     // 先把要关闭的东西收集出来、放掉锁，再逐个 await 关闭。
     // 直接边持锁边 await 会因为锁竞争把新连接卡住。
     let shells: Vec<(String, ShellWriter)> = state.shells.lock().await.drain().collect();
     for (_, w) in shells {
         let _ = w.close().await;
     }
+    for (_, sh) in state.local_shells.lock().await.drain() {
+        sh.close();
+    }
 
     state.sftps.lock().await.clear();
 
-    // VNC 每帧都要抢这把锁，用 try_lock：抢不到说明正在传帧，
-    // 丢掉最后一个引用同样会断开 TCP，不必在这里干等。
-    let vncs: Vec<Arc<Mutex<nexere_core::VncSession>>> =
-        state.vncs.lock().await.drain().map(|(_, s)| s).collect();
-    for s in vncs {
-        if let Ok(mut g) = s.try_lock() {
-            g.shutdown().await;
-        }
-    }
-
-    // FTP 是阻塞客户端，quit 必须扔到阻塞线程池
-    let ftps: Vec<Arc<nexere_core::FtpClient>> =
-        state.ftps.lock().await.drain().map(|(_, c)| c).collect();
-    for c in ftps {
-        let _ = tokio::task::spawn_blocking(move || c.quit()).await;
-    }
+    // VNC / FTP 走统一清理（VNC 用 try_lock，FTP 的 quit 扔阻塞线程池）
+    state.close_vncs(None).await;
+    state.close_ftps(None).await;
 
     // RDP / 串口 / Telnet 的会话表在各自的托管状态里，关的时候只置标志、不等线程
     rdp::close_all(rdp);
@@ -211,8 +303,20 @@ async fn lock_vault(
     rdp: State<'_, rdp::RdpState>,
     serial: State<'_, serial::SerialState>,
     telnet: State<'_, telnet::TelnetState>,
+    ops: State<'_, ops::OpsState>,
+    market: State<'_, market::MarketState>,
+    inspect: State<'_, Arc<ext::InspectState>>,
 ) -> Result<(), String> {
-    teardown(&state, &rdp, &serial, &telnet).await;
+    teardown(
+        &state,
+        &rdp,
+        &serial,
+        &telnet,
+        &ops,
+        &market,
+        inspect.inner().as_ref(),
+    )
+    .await;
     Ok(())
 }
 
@@ -242,7 +346,9 @@ fn merge_auth_secrets(dst: &mut Host, src: &Host) {
         ) if password.is_empty() => *password = old.clone(),
         (
             nexere_core::AuthMethod::Key { passphrase, .. },
-            nexere_core::AuthMethod::Key { passphrase: old, .. },
+            nexere_core::AuthMethod::Key {
+                passphrase: old, ..
+            },
         ) if passphrase.as_deref().unwrap_or("").is_empty() => *passphrase = old.clone(),
         _ => {}
     }
@@ -284,37 +390,47 @@ async fn add_host(state: State<'_, AppState>, host: Host) -> Result<(), String> 
 
 /// 修改一台已有主机（按 id 覆盖）。
 #[tauri::command]
-async fn update_host(state: State<'_, AppState>, host: Host) -> Result<(), String> {
-    let mut guard = state.vault.lock().await;
-    let vault = guard.as_mut().ok_or("凭据库还没解锁")?;
-    let snapshot: Vec<Host> = vault.hosts().to_vec();
-    let existing = vault.find(&host.id).cloned();
-    let mut host = host;
-    merge_host_secrets(&mut host, existing.as_ref(), &snapshot);
-    vault.update_host(host.clone()).map_err(to_msg)?;
-    drop(guard);
+async fn update_host(
+    state: State<'_, AppState>,
+    host: Host,
+    rdp: State<'_, rdp::RdpState>,
+    ops: State<'_, ops::OpsState>,
+    market: State<'_, market::MarketState>,
+) -> Result<(), String> {
+    // 凭据库锁只包住读写本身：后面的关闭操作可能等网络超时，不能占着库锁。
+    let host_id = host.id.clone();
+    {
+        let mut guard = state.vault.lock().await;
+        let vault = guard.as_mut().ok_or("凭据库还没解锁")?;
+        let snapshot: Vec<Host> = vault.hosts().to_vec();
+        let existing = vault.find(&host.id).cloned();
+        let mut host = host;
+        merge_host_secrets(&mut host, existing.as_ref(), &snapshot);
+        vault.update_host(host).map_err(to_msg)?;
+    }
 
-    // 配置变了，缓存连接必须作废，否则还用旧密码/旧端口
-    if let Some(s) = state.sftps.lock().await.remove(&host.id) {
-        let _ = s.close().await;
-    }
-    if let Some(c) = state.clients.lock().await.remove(&host.id) {
-        c.disconnect().await;
-    }
+    // 配置变了，缓存连接、隧道、转发、VNC/RDP 会话全部作废，
+    // 否则改了密码/删了主机以后旧会话还能继续用。
+    purge_host_runtime(&state, &rdp, &ops, &market, &host_id).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn remove_host(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let mut guard = state.vault.lock().await;
-    let vault = guard.as_mut().ok_or("凭据库还没解锁")?;
-    let removed = vault.remove_host(&id).map_err(to_msg)?;
-    // 顺手清掉这张主机的缓存连接，否则改了密码还得重启应用
-    if let Some(s) = state.sftps.lock().await.remove(&id) {
-        let _ = s.close().await;
-    }
-    if let Some(c) = state.clients.lock().await.remove(&id) {
-        c.disconnect().await;
+async fn remove_host(
+    state: State<'_, AppState>,
+    id: String,
+    rdp: State<'_, rdp::RdpState>,
+    ops: State<'_, ops::OpsState>,
+    market: State<'_, market::MarketState>,
+) -> Result<bool, String> {
+    let removed = {
+        let mut guard = state.vault.lock().await;
+        let vault = guard.as_mut().ok_or("凭据库还没解锁")?;
+        vault.remove_host(&id).map_err(to_msg)?
+    };
+    if removed {
+        // 顺手清掉这张主机的全部缓存会话，否则改了密码还得重启应用
+        purge_host_runtime(&state, &rdp, &ops, &market, &id).await;
     }
     Ok(removed)
 }
@@ -325,7 +441,7 @@ async fn remove_host(state: State<'_, AppState>, id: String) -> Result<bool, Str
 ///
 /// 只保留尾部 32KB：连接慢的时候 `motd` 可能有几十 KB，前端的
 /// scrollback 本来就是 10000 行，截掉开头的旧内容不影响观感。
-pub(crate) async fn stash_backlog(app: &AppHandle, sid: &str, text: &str) {
+pub(crate) async fn stash_backlog<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, text: &str) {
     const KEEP: usize = 32 * 1024;
     if let Some(st) = app.try_state::<AppState>() {
         let mut bl = st.backlog.lock().await;
@@ -354,6 +470,48 @@ async fn shell_backlog(state: State<'_, AppState>, session_id: String) -> Result
         .unwrap_or_default())
 }
 
+
+/// 选择本地文件并通过当前 SSH 会话的 ZMODEM `rz` 上传（单文件，最大 100 MB）。
+#[tauri::command]
+async fn zmodem_upload_pick(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let app_dialog = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_dialog.dialog().file().blocking_pick_file()
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败：{e}"))?;
+    let Some(file_path) = picked else {
+        return Ok(());
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("无法读取所选文件：{e}"))?;
+    let data = std::fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+    if data.len() > 100 * 1024 * 1024 {
+        return Err("ZMODEM 上传暂只支持 100 MB 以内的文件".into());
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let replies = zmodem_shell::start_upload(&app, &session_id, name, data)?;
+    let writer = { state.shells.lock().await.get(&session_id).cloned() };
+    let Some(writer) = writer else {
+        return Err("终端会话已关闭".into());
+    };
+    for reply in replies {
+        writer
+            .write_bytes(&reply)
+            .await
+            .map_err(|e| format!("发送 ZMODEM 首帧失败：{e}"))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn ssh_connect(
     app: AppHandle,
@@ -370,11 +528,7 @@ async fn ssh_connect(
 
     let (mut reader, writer) = session.split();
     let session_id = next_session_id();
-    state
-        .shells
-        .lock()
-        .await
-        .insert(session_id.clone(), writer);
+    state.shells.lock().await.insert(session_id.clone(), writer);
     state
         .backlog
         .lock()
@@ -385,6 +539,7 @@ async fn ssh_connect(
     let app_handle = app.clone();
     let sid = session_id.clone();
     tauri::async_runtime::spawn(async move {
+        let mut exit_reason = String::new();
         while let Some(msg) = reader.next().await {
             match msg {
                 ChannelMsg::Data { data } => {
@@ -423,7 +578,14 @@ async fn ssh_connect(
                         stash_backlog(&app_handle, &sid, &text).await;
                     }
                 }
-                ChannelMsg::ExitStatus { .. } | ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_reason = format!("远端进程已退出（状态 {exit_status}）");
+                    break;
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => {
+                    exit_reason = "远端已关闭连接".into();
+                    break;
+                }
                 _ => {}
             }
         }
@@ -433,7 +595,10 @@ async fn ssh_connect(
         if let Some(st) = app_handle.try_state::<AppState>() {
             st.shells.lock().await.remove(&sid);
         }
-        let _ = app_handle.emit(&format!("ssh://exit/{sid}"), ());
+        if exit_reason.is_empty() {
+            exit_reason = "连接已断开".into();
+        }
+        let _ = app_handle.emit(&format!("ssh://exit/{sid}"), &exit_reason);
     });
 
     Ok(session_id)
@@ -449,8 +614,17 @@ async fn ssh_write(
         let shells = state.shells.lock().await;
         shells.get(&session_id).cloned()
     };
-    let writer = writer.ok_or("会话已经结束")?;
-    writer.write_bytes(data.as_bytes()).await.map_err(to_msg)
+    if let Some(writer) = writer {
+        return writer.write_bytes(data.as_bytes()).await.map_err(to_msg);
+    }
+    let local = {
+        let map = state.local_shells.lock().await;
+        map.get(&session_id).cloned()
+    };
+    if let Some(sh) = local {
+        return sh.write(data.as_bytes());
+    }
+    Err("会话已经结束".into())
 }
 
 #[tauri::command]
@@ -464,8 +638,18 @@ async fn ssh_resize(
         let shells = state.shells.lock().await;
         shells.get(&session_id).cloned()
     };
-    let writer = writer.ok_or("会话已经结束")?;
-    writer.resize(cols, rows).await.map_err(to_msg)
+    if let Some(writer) = writer {
+        return writer.resize(cols, rows).await.map_err(to_msg);
+    }
+    let local = {
+        let map = state.local_shells.lock().await;
+        map.get(&session_id).cloned()
+    };
+    if let Some(sh) = local {
+        sh.resize(cols, rows);
+        return Ok(());
+    }
+    Err("会话已经结束".into())
 }
 
 #[tauri::command]
@@ -475,7 +659,32 @@ async fn ssh_close(state: State<'_, AppState>, session_id: String) -> Result<(),
     if let Some(w) = writer {
         w.close().await.map_err(to_msg)?;
     }
+    if let Some(sh) = state.local_shells.lock().await.remove(&session_id) {
+        sh.close();
+    }
     Ok(())
+}
+
+/// 新开一个本机 PowerShell 标签（ConPTY）。事件名与 SSH 共用 `ssh://data/{sid}`。
+#[tauri::command]
+async fn local_shell_open(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let sid = next_session_id();
+    // 先建 backlog，避免 PowerShell 在读取线程启动后、前端监听前的首批输出丢失
+    state
+        .backlog
+        .lock()
+        .await
+        .insert(sid.clone(), String::new());
+    match local_shell::open(&app, &sid, 120, 32) {
+        Ok(shell) => {
+            state.local_shells.lock().await.insert(sid.clone(), shell);
+            Ok(sid)
+        }
+        Err(e) => {
+            state.backlog.lock().await.remove(&sid);
+            Err(e)
+        }
+    }
 }
 
 // ------------------------------------------------------------------ 远程命令
@@ -558,7 +767,11 @@ async fn sftp_rename(
 ///
 /// 前端监听 `transfer://progress`，payload 里带 hostId 和方向，
 /// 多个传输同时进行时靠这两个字段区分。
-fn progress_hook(app: AppHandle, host_id: String, direction: &'static str) -> nexere_core::ProgressFn {
+fn progress_hook(
+    app: AppHandle,
+    host_id: String,
+    direction: &'static str,
+) -> nexere_core::ProgressFn {
     Arc::new(move |p: Progress| {
         let _ = app.emit(
             "transfer://progress",
@@ -737,35 +950,32 @@ async fn host_test(state: State<'_, AppState>, host: Host) -> Result<TestResult,
     }
     let started = std::time::Instant::now();
     match host.protocol {
-        nexere_core::Protocol::Ssh | nexere_core::Protocol::Sftp => match SshClient::connect(
-            &host,
-            ConnectOptions::default(),
-        )
-        .await
-        {
-            Ok(client) => {
-                let out = client.exec("echo nexere-ok").await;
-                client.disconnect().await;
-                match out {
-                    Ok(o) if o.success() => Ok(test_result(
-                        started,
-                        true,
-                        format!("SSH 连接成功（{} ms）", started.elapsed().as_millis()),
-                    )),
-                    Ok(o) => Ok(test_result(
-                        started,
-                        true,
-                        format!("SSH 已连接，但命令返回异常：{}", o.stderr_lossy()),
-                    )),
-                    Err(e) => Ok(test_result(
-                        started,
-                        true,
-                        format!("SSH 已连接（执行命令失败：{e}）"),
-                    )),
+        nexere_core::Protocol::Ssh | nexere_core::Protocol::Sftp => {
+            match SshClient::connect(&host, ConnectOptions::default()).await {
+                Ok(client) => {
+                    let out = client.exec("echo nexere-ok").await;
+                    client.disconnect().await;
+                    match out {
+                        Ok(o) if o.success() => Ok(test_result(
+                            started,
+                            true,
+                            format!("SSH 连接成功（{} ms）", started.elapsed().as_millis()),
+                        )),
+                        Ok(o) => Ok(test_result(
+                            started,
+                            true,
+                            format!("SSH 已连接，但命令返回异常：{}", o.stderr_lossy()),
+                        )),
+                        Err(e) => Ok(test_result(
+                            started,
+                            true,
+                            format!("SSH 已连接（执行命令失败：{e}）"),
+                        )),
+                    }
                 }
+                Err(e) => Ok(test_result(started, false, e.to_string())),
             }
-            Err(e) => Ok(test_result(started, false, e.to_string())),
-        },
+        }
 
         nexere_core::Protocol::Vnc => {
             let password = match &host.auth {
@@ -806,11 +1016,7 @@ async fn host_test(state: State<'_, AppState>, host: Host) -> Result<TestResult,
             let password = match &host.auth {
                 nexere_core::AuthMethod::Password { password } => password.clone(),
                 nexere_core::AuthMethod::Key { .. } => {
-                    return Ok(test_result(
-                        started,
-                        false,
-                        "FTP 只支持用户名密码认证",
-                    ))
+                    return Ok(test_result(started, false, "FTP 只支持用户名密码认证"))
                 }
             };
             let tls = matches!(host.protocol, nexere_core::Protocol::Ftps);
@@ -818,14 +1024,19 @@ async fn host_test(state: State<'_, AppState>, host: Host) -> Result<TestResult,
             let hostname = host.hostname.clone();
             let user = host.username.clone();
             let fut = tokio::task::spawn_blocking(move || {
-                let client = nexere_core::FtpClient::connect(&hostname, port, &user, &password, tls)?;
+                let client =
+                    nexere_core::FtpClient::connect(&hostname, port, &user, &password, tls)?;
                 let pwd = client.pwd();
                 client.quit();
                 pwd
             });
             match tokio::time::timeout(std::time::Duration::from_secs(20), fut).await {
                 Err(_) => Ok(test_result(started, false, "FTP 连接超时（20 秒）")),
-                Ok(Err(e)) => Ok(test_result(started, false, format!("FTP 连接任务失败：{e}"))),
+                Ok(Err(e)) => Ok(test_result(
+                    started,
+                    false,
+                    format!("FTP 连接任务失败：{e}"),
+                )),
                 Ok(Ok(Err(e))) => Ok(test_result(started, false, format!("FTP 连接失败：{e}"))),
                 Ok(Ok(Ok(pwd))) => Ok(test_result(
                     started,
@@ -849,11 +1060,18 @@ async fn host_test(state: State<'_, AppState>, host: Host) -> Result<TestResult,
             .await
             {
                 Err(_) => Ok(test_result(started, false, format!("连接 {addr} 超时"))),
-                Ok(Err(e)) => Ok(test_result(started, false, format!("连接 {addr} 失败：{e}"))),
+                Ok(Err(e)) => Ok(test_result(
+                    started,
+                    false,
+                    format!("连接 {addr} 失败：{e}"),
+                )),
                 Ok(Ok(_)) => Ok(test_result(
                     started,
                     true,
-                    format!("Telnet 端口可达：{addr}（{} ms，登录后进入交互终端）", started.elapsed().as_millis()),
+                    format!(
+                        "Telnet 端口可达：{addr}（{} ms，登录后进入交互终端）",
+                        started.elapsed().as_millis()
+                    ),
                 )),
             }
         }
@@ -874,18 +1092,30 @@ async fn host_test(state: State<'_, AppState>, host: Host) -> Result<TestResult,
             .await
             {
                 Err(_) => Ok(test_result(started, false, format!("连接 {addr} 超时"))),
-                Ok(Err(e)) => Ok(test_result(started, false, format!("连接 {addr} 失败：{e}"))),
+                Ok(Err(e)) => Ok(test_result(
+                    started,
+                    false,
+                    format!("连接 {addr} 失败：{e}"),
+                )),
                 Ok(Ok(_)) => Ok(test_result(
                     started,
                     true,
-                    format!("RDP 端口可达：{addr}（{} ms，完整登录请打开远程桌面）", started.elapsed().as_millis()),
+                    format!(
+                        "RDP 端口可达：{addr}（{} ms，完整登录请打开远程桌面）",
+                        started.elapsed().as_millis()
+                    ),
                 )),
             }
         }
 
         nexere_core::Protocol::Serial => {
-            let baud = if host.port == 0 { 115_200 } else { host.port as u32 };
-            let spec = nexere_core::serial::SerialSpec::for_host(&host.hostname, baud, &host.serial);
+            let baud = if host.port == 0 {
+                115_200
+            } else {
+                host.port as u32
+            };
+            let spec =
+                nexere_core::serial::SerialSpec::for_host(&host.hostname, baud, &host.serial);
             if let Err(e) = spec.validate() {
                 return Ok(test_result(started, false, e));
             }
@@ -1000,11 +1230,9 @@ fn reveal_local(path: &str) -> Result<(), String> {
         return Err(format!("路径不存在：{}", p.display()));
     }
     if p.is_dir() {
-        tauri_plugin_opener::open_path(&p, None::<&str>)
-            .map_err(|e| format!("无法打开文件夹：{e}"))
+        tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| format!("无法打开文件夹：{e}"))
     } else {
-        tauri_plugin_opener::reveal_item_in_dir(&p)
-            .map_err(|e| format!("无法打开所在文件夹：{e}"))
+        tauri_plugin_opener::reveal_item_in_dir(&p).map_err(|e| format!("无法打开所在文件夹：{e}"))
     }
 }
 
@@ -1052,7 +1280,6 @@ async fn sftp_copy(
 
 // ------------------------------------------------------------------ 入口
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// 把主窗口捞回来：显示 → 去最小化 → 抢焦点。
 ///
 /// 三步都要做。只 show 的话，窗口在最小化状态下仍然是"不可见"；
@@ -1065,7 +1292,12 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 只允许一个实例：第二次启动只负责把已有窗口叫回前台，然后退出。
+    if !single_instance::acquire() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1083,9 +1315,18 @@ pub fn run() {
         .manage(zmodem_shell::ZmodemState::new())
         .manage(std::sync::Arc::new(ext::InspectState::default()))
         .setup(|app| {
+            // 监听后续启动的实例发来的“显示主窗口”通知。
+            let handle = app.handle().clone();
+            single_instance::watch(move || show_main(&handle));
+
             // 限速是全局静态量，进程一起来就得按上次的设置生效
             let s = ext::load_ui_settings();
             nexere_core::transfer::set_rate_limit(s.rate_limit_kbps * 1024);
+            nexere_core::ssh::set_x11_display(if s.x11_forward {
+                Some(s.x11_display.clone())
+            } else {
+                None
+            });
 
             // 托盘：常驻的运维工具关掉窗口就退出很难用，
             // 所以默认"关闭 = 收进托盘"，需要真退出走托盘菜单。
@@ -1153,9 +1394,14 @@ pub fn run() {
             pro::bookmarks_get,
             pro::bookmarks_set,
             pro::check_update,
+            pro::apply_update,
             pro::ai_suggest,
             pro::sync_push,
             pro::sync_pull,
+            pro::sync_s3_push,
+            pro::sync_s3_pull,
+            pro::sync_folder_push,
+            pro::sync_folder_pull,
             pro::secret_get,
             pro::secret_set,
             pro::file_to_b64,
@@ -1164,8 +1410,23 @@ pub fn run() {
             rdp::rdp_take_frame,
             rdp::rdp_input,
             rdp::rdp_close,
+            rdp::rdp_layout,
             rdp::rdp_resize,
             rdp::rdp_trust_fingerprint,
+            rdp::rdp_known_hosts,
+            rdp::rdp_forget_host,
+            remote::remote_share_start,
+            remote::remote_share_approval,
+            remote::remote_share_stop,
+            remote::remote_connect,
+            remote::remote_disconnect,
+            remote::remote_send_input,
+            remote::remote_send_files,
+            remote::remote_share_send_files,
+            remote::remote_pick_files,
+            zmodem_upload_pick,
+            remote::remote_save_capture,
+            remote::remote_status,
             has_vault,
             create_vault,
             unlock_vault,
@@ -1175,6 +1436,7 @@ pub fn run() {
             update_host,
             remove_host,
             ssh_connect,
+            local_shell_open,
             shell_backlog,
             ssh_write,
             ssh_resize,

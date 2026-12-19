@@ -37,9 +37,40 @@ export function saveSettings(s: Settings) {
   }
 }
 
-/** 主题通过 `<html data-theme="light">` 切换，CSS 里只改变量，不动结构。 */
+const inTauri = () =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/**
+ * 主题通过 `<html data-theme="light">` 切换，CSS 里只改变量，不动结构。
+ * Tauri 下还要同步原生窗口主题，否则标题栏/系统菜单会一直停在配置里的
+ * 初始值（之前写死为 Dark），与页面亮暗不一致。
+ */
 export function applyTheme(theme: Settings["theme"]) {
   document.documentElement.dataset.theme = theme;
+  if (!inTauri()) return;
+  void import("@tauri-apps/api/window")
+    .then(({ getCurrentWindow }) => getCurrentWindow().setTheme(theme === "high-contrast" ? "dark" : theme))
+    .catch(() => undefined);
+}
+
+export type Appearance = Pick<Settings, "theme" | "accent" | "lang">;
+
+/** 主窗口改了外观后通知其它窗口（例如独立远程会话窗口）。 */
+export function broadcastAppearance(appearance: Appearance) {
+  if (!inTauri()) return;
+  void import("@tauri-apps/api/event")
+    .then(({ emit }) => emit("nexere://appearance", appearance))
+    .catch(() => undefined);
+}
+
+export async function listenAppearance(
+  onChange: (appearance: Appearance) => void
+): Promise<() => void> {
+  if (!inTauri()) return () => undefined;
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<Appearance>("nexere://appearance", (event) =>
+    onChange(event.payload)
+  );
 }
 
 /** 强调色同理：`data-accent` 覆盖 --accent 两个变量即可，不需要重排任何组件。 */

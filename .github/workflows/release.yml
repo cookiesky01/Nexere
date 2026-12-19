@@ -1,7 +1,7 @@
 name: Release
 
-# 发布工作流（0.9.4 口径）：推送 v* tag 时触发，例如：
-#   git tag v0.9.4 && git push origin v0.9.4
+# 发布工作流（0.10.0 口径）：推送 v* tag 时触发，例如：
+#   git tag v0.10.0 && git push origin v0.10.0
 # 在 windows-latest 上执行 installer/build-portable.ps1 + installer/build-installer.ps1，
 # 生成 setup.exe / portable.zip / .sha256 / SHA256SUMS.txt，并由 gh 发布为非 draft 的
 # GitHub Release（客户端更新检查读 /releases/latest，draft 不会被看到）。
@@ -14,7 +14,7 @@ name: Release
 #   只有手动选择 tag ref（github.ref 为 refs/tags/v*）时才走发布步骤。
 #
 # 分支 main 的 fmt / clippy / test / UI build / DocsSync 门禁在 ci.yml；本工作流只负责发布产物。
-# 发布版本号来自仓库版本文件（Cargo.toml 为准，当前 0.9.4，8 处同步点由 installer/common.ps1
+# 发布版本号来自仓库版本文件（Cargo.toml 为准，当前 0.10.0，8 处同步点由 installer/common.ps1
 # 的 Assert-VersionConsistency 校验；DocsSync 由 build-portable/build-installer 内部校验），
 # 本文件不写死版本号，也不写死任何产物哈希（SHA256SUMS.txt 在构建后现场计算）。
 # 打 tag 前先跑 `cargo test --workspace` 与 `./installer/common.ps1` 的 Assert-* 自检。
@@ -182,7 +182,7 @@ jobs:
           ## 手动更新（备用渠道）
           - 百度网盘：https://pan.baidu.com/s/1t4VF3ucYG6mdZS7T1IoHNQ?pwd=2026 （提取码：2026）。网盘为手动备用渠道、可能滞后；下载后按上面「安装 / 便携版」覆盖即可。若网盘文件哈希与本页 `SHA256SUMS.txt` 不一致，以本页 GitHub Release 资产为准。
           - 文档与使用指南：https://nexere.readthedocs.io/
-          - 自动检查更新：客户端「检查更新」读取 GitHub Releases 最新正式版（`/releases/latest`；本 Release 为非 draft 正式版），发现新版本后只提示并给出下载入口，不会静默安装，也不会自动上传数据。
+          - 更新检查与下载安装：客户端启动后查询一次、也可手动检查 GitHub Releases 最新正式版（`/releases/latest`；本 Release 为非 draft 正式版）并在顶部提示。安装版发现新版本且资产提供可校验 SHA-256 时，可由用户点击「下载并安装更新」下载安装包、校验 SHA-256、静默覆盖安装并重启；便携版只提示前往发布页下载便携包，不在应用内安装；不会后台定时检查或静默升级，不会自动上传数据。
 
           ## 校验方式
           - 本页附 `SHA256SUMS.txt`，逐行列出 setup、portable 及其 `.sha256` 共 4 个文件的 SHA-256（格式 `<sha256>  <文件名>`）；同名 `.sha256` 旁路文件与 `SHA256SUMS.txt` 对应行一致。
@@ -191,7 +191,7 @@ jobs:
           - 校验值由 CI 在构建结束后现场计算（`Get-FileHash`），不写死在 workflow 或文档中；如不一致请勿运行，并在 Issues 反馈。
 
           ## 平台与范围限制
-          - 仅提供 **Windows x64** 预编译产物（Windows 10 1809+ / 11；需要 WebView2）；Linux / macOS 暂不提供预编译包，请按 README「从源码构建」；不提供后台自动升级（检查更新只提示并跳转下载）。
+          - 仅提供 **Windows x64** 预编译产物（Windows 10 1809+ / 11；需要 WebView2）；Linux / macOS 暂不提供预编译包，请按 README「从源码构建」；不提供后台定时自动升级（应用内更新需用户主动点击，便携版只提示前往发布页手动替换）。
           - 数据与凭据只存在本机 `%USERPROFILE%\.nexere`；RDP / VNC / 串口 / Telnet / FTP 等能力依赖目标主机或本机环境，详见 README 与使用说明。
           - 主密码只存在本地：忘记主密码无法恢复；升级、重装或卸载前请自行备份 `%USERPROFILE%\.nexere`。
           '@

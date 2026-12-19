@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use nexere_core::transfer::download_file;
 use nexere_core::RemoteEntry;
 
-use crate::{ensure_sftp, host_of, next_session_id, to_msg, AppState};
+use crate::{ensure_sftp, host_of, next_session_id, to_msg, AppState, VncEntry};
 
 // ------------------------------------------------------------------ VNC 远程桌面
 
@@ -56,7 +56,11 @@ pub(crate) async fn vnc_connect(
     };
 
     // 主机表单里的 port 对 VNC 是 5900 起的显示号，用户填 1 就是 :1 → 5901
-    let port = if host.port < 100 { 5900 + host.port } else { host.port };
+    let port = if host.port < 100 {
+        5900 + host.port
+    } else {
+        host.port
+    };
 
     let session = nexere_core::VncSession::connect(&host.hostname, port, &password, true)
         .await
@@ -69,11 +73,13 @@ pub(crate) async fn vnc_connect(
         name: session.name.clone(),
     };
 
-    state
-        .vncs
-        .lock()
-        .await
-        .insert(info.id.clone(), Arc::new(Mutex::new(session)));
+    state.vncs.lock().await.insert(
+        info.id.clone(),
+        VncEntry {
+            host_id: host_id.clone(),
+            session: Arc::new(Mutex::new(session)),
+        },
+    );
     Ok(info)
 }
 
@@ -89,7 +95,7 @@ pub(crate) async fn vnc_poll(
 ) -> Result<Option<VncFrame>, String> {
     let session = {
         let map = state.vncs.lock().await;
-        map.get(&id).cloned()
+        map.get(&id).map(|e| e.session.clone())
     }
     .ok_or_else(|| format!("VNC 会话不存在：{id}"))?;
 
@@ -102,8 +108,11 @@ pub(crate) async fn vnc_poll(
             .map_err(|_| "VNC 等待首帧超时，检查服务端是否在推流".to_string())?
             .map_err(to_msg)?;
     } else {
-        match tokio::time::timeout(std::time::Duration::from_millis(300), s.request_update(true))
-            .await
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            s.request_update(true),
+        )
+        .await
         {
             Ok(Ok(_)) => {}
             // 超时 = 画面这 300ms 没变。但如果这期间收到了剪贴板，
@@ -138,7 +147,7 @@ pub(crate) async fn vnc_key(
 ) -> Result<(), String> {
     let session = {
         let map = state.vncs.lock().await;
-        map.get(&id).cloned()
+        map.get(&id).map(|e| e.session.clone())
     }
     .ok_or_else(|| format!("VNC 会话不存在：{id}"))?;
     let mut s = session.lock().await;
@@ -155,7 +164,7 @@ pub(crate) async fn vnc_pointer(
 ) -> Result<(), String> {
     let session = {
         let map = state.vncs.lock().await;
-        map.get(&id).cloned()
+        map.get(&id).map(|e| e.session.clone())
     }
     .ok_or_else(|| format!("VNC 会话不存在：{id}"))?;
     let mut s = session.lock().await;
@@ -171,7 +180,7 @@ pub(crate) async fn vnc_cut_text(
 ) -> Result<(), String> {
     let session = {
         let map = state.vncs.lock().await;
-        map.get(&id).cloned()
+        map.get(&id).map(|e| e.session.clone())
     }
     .ok_or_else(|| format!("VNC 会话不存在：{id}"))?;
     let mut s = session.lock().await;
@@ -180,10 +189,13 @@ pub(crate) async fn vnc_cut_text(
 
 /// 主动向服务端要一次剪贴板（"复制远端的复制内容"）。
 #[tauri::command]
-pub(crate) async fn vnc_request_clipboard(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub(crate) async fn vnc_request_clipboard(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     let session = {
         let map = state.vncs.lock().await;
-        map.get(&id).cloned()
+        map.get(&id).map(|e| e.session.clone())
     }
     .ok_or_else(|| format!("VNC 会话不存在：{id}"))?;
     let mut s = session.lock().await;
@@ -193,7 +205,7 @@ pub(crate) async fn vnc_request_clipboard(state: State<'_, AppState>, id: String
 #[tauri::command]
 pub(crate) async fn vnc_close(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let session = state.vncs.lock().await.remove(&id);
-    if let Some(s) = session {
+    if let Some(s) = session.map(|e| e.session) {
         // 拿到独占才关得干净；拿不到说明正在传帧，直接丢掉引用也会触发 TCP 关闭
         if let Ok(mut g) = s.try_lock() {
             g.shutdown().await;
@@ -205,13 +217,14 @@ pub(crate) async fn vnc_close(state: State<'_, AppState>, id: String) -> Result<
 // ------------------------------------------------------------------ FTP / FTPS
 
 #[tauri::command]
-pub(crate) async fn ftp_connect(state: State<'_, AppState>, host_id: String) -> Result<String, String> {
+pub(crate) async fn ftp_connect(
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<String, String> {
     let host = host_of(&state, &host_id).await?;
     let password = match &host.auth {
         nexere_core::AuthMethod::Password { password } => password.clone(),
-        nexere_core::AuthMethod::Key { .. } => {
-            return Err("FTP 只支持用户名密码认证".into())
-        }
+        nexere_core::AuthMethod::Key { .. } => return Err("FTP 只支持用户名密码认证".into()),
     };
     let tls = matches!(host.protocol, nexere_core::Protocol::Ftps);
     // 表单里端口留空（0）时按协议给默认值：FTPS 走显式 TLS，端口仍是 21
@@ -232,7 +245,10 @@ pub(crate) async fn ftp_connect(state: State<'_, AppState>, host_id: String) -> 
     Ok(pwd)
 }
 
-async fn ftp_of(state: &State<'_, AppState>, host_id: &str) -> Result<Arc<nexere_core::FtpClient>, String> {
+async fn ftp_of(
+    state: &State<'_, AppState>,
+    host_id: &str,
+) -> Result<Arc<nexere_core::FtpClient>, String> {
     if let Some(c) = state.ftps.lock().await.get(host_id).cloned() {
         return Ok(c);
     }
@@ -529,7 +545,10 @@ pub(crate) async fn local_preview(path: String) -> Result<Preview, String> {
             let mut data = vec![0u8; want];
             let mut filled = 0usize;
             while filled < want {
-                let n = f.read(&mut data[filled..]).await.map_err(|e| e.to_string())?;
+                let n = f
+                    .read(&mut data[filled..])
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if n == 0 {
                     break;
                 }
@@ -600,10 +619,7 @@ pub(crate) async fn remote_preview(
             truncated: false,
         });
     }
-    let (head, size) = sftp
-        .read_head(&path, 64 * 1024)
-        .await
-        .map_err(to_msg)?;
+    let (head, size) = sftp.read_head(&path, 64 * 1024).await.map_err(to_msg)?;
     let kind = classify(&head);
 
     match kind {
@@ -779,8 +795,10 @@ pub(crate) fn expand_local_path(path: &str) -> std::path::PathBuf {
 /// 保存本机文本文件（预览面板里"编辑 → 保存"、终端录制保存用）。
 ///
 /// 和远端那份走同一套前端逻辑，只是不用开 SFTP。
-/// 先写临时文件再 rename，避免写到一半断电留下半截文件；
-/// Windows 的 rename 不能覆盖已存在文件，所以目标存在时先删再换。
+/// 先写临时文件再替换，避免写到一半断电留下半截文件。
+/// Windows 的 rename 不能覆盖已存在文件，不能像旧实现那样先删原文件再 rename：
+/// 第二步一旦失败（杀软/占用/磁盘满），原文件就永久丢了。这里改成先把原文件
+/// 改成备份，新文件就位后再删备份；新文件放不进去就把备份改回来。
 #[tauri::command]
 pub(crate) async fn local_save_text(path: String, text: String) -> Result<(), String> {
     let target = expand_local_path(&path);
@@ -794,20 +812,51 @@ pub(crate) async fn local_save_text(path: String, text: String) -> Result<(), St
     tokio::fs::write(&tmp, text.as_bytes())
         .await
         .map_err(|e| format!("写入失败：{e}（文件可能只读）"))?;
-    let mut result = tokio::fs::rename(&tmp, &target).await;
-    if result.is_err() && tokio::fs::metadata(&target).await.is_ok() {
-        // 目标已存在：Windows 上 rename 会失败，先移除旧文件再重试
-        if let Err(e) = tokio::fs::remove_file(&target).await {
+
+    let result = if tokio::fs::metadata(&target).await.is_ok() {
+        let backup = target.with_extension(format!(
+            "{}.nexere-bak",
+            target
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ));
+        // 上次异常退出残留的备份直接清掉，避免 rename 因备份已存在而失败
+        let _ = tokio::fs::remove_file(&backup).await;
+        if let Err(e) = tokio::fs::rename(&target, &backup).await {
             let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("替换原文件失败：{e}"));
+            return Err(format!("备份原文件失败：{e}"));
         }
-        result = tokio::fs::rename(&tmp, &target).await;
-    }
-    if let Err(e) = result {
+        match tokio::fs::rename(&tmp, &target).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&backup).await;
+                Ok(())
+            }
+            Err(e) => {
+                let restored = tokio::fs::rename(&backup, &target).await;
+                let _ = tokio::fs::remove_file(&tmp).await;
+                if restored.is_ok() {
+                    Err(format!("替换原文件失败：{e}"))
+                } else {
+                    Err(format!(
+                        "替换原文件失败：{e}；原文件恢复也失败，备份保留在 {}",
+                        backup.display()
+                    ))
+                }
+            }
+        }
+    } else {
+        tokio::fs::rename(&tmp, &target)
+            .await
+            .map_err(|e| format!("保存文件失败：{e}"))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    };
+    if result.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("替换原文件失败：{e}"));
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -823,7 +872,9 @@ mod preview_tests {
     }
 
     fn jpeg() -> Vec<u8> {
-        vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01]
+        vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01,
+        ]
     }
 
     fn gif() -> Vec<u8> {
@@ -834,7 +885,9 @@ mod preview_tests {
 
     fn bmp() -> Vec<u8> {
         let mut v = b"BM".to_vec();
-        v.extend_from_slice(&[0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00]);
+        v.extend_from_slice(&[
+            0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+        ]);
         v.extend_from_slice(&[0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
         v
     }
@@ -858,7 +911,10 @@ mod preview_tests {
             ("webp", webp()),
         ] {
             assert_eq!(classify(&bytes), "image", "{name} 应识别为 image");
-            assert!(bytes.contains(&0), "{name} 测试样本应包含 NUL，才能覆盖旧 bug");
+            assert!(
+                bytes.contains(&0),
+                "{name} 测试样本应包含 NUL，才能覆盖旧 bug"
+            );
         }
     }
 
@@ -889,14 +945,50 @@ mod preview_tests {
     }
 
     #[test]
+    fn local_save_text_overwrites_and_leaves_no_temp_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("nexere-local-save-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.txt");
+        let path = target.to_string_lossy().to_string();
+        tauri::async_runtime::block_on(local_save_text(path.clone(), "first".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        tauri::async_runtime::block_on(local_save_text(path, "second".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n != "note.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时/备份文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn local_path_expands_tilde() {
         if let Some(home) = nexere_core::home_dir() {
-            assert_eq!(expand_local_path("~/nexere-session.cast"), home.join("nexere-session.cast"));
-            assert_eq!(expand_local_path("~\\nexere-session.cast"), home.join("nexere-session.cast"));
+            assert_eq!(
+                expand_local_path("~/nexere-session.cast"),
+                home.join("nexere-session.cast")
+            );
+            assert_eq!(
+                expand_local_path("~\\nexere-session.cast"),
+                home.join("nexere-session.cast")
+            );
             assert_eq!(expand_local_path("~"), home);
         }
         // 非 ~ 开头的路径原样保留
-        assert_eq!(expand_local_path("/tmp/a.txt"), std::path::PathBuf::from("/tmp/a.txt"));
-        assert_eq!(expand_local_path("C:\\tmp\\a.txt"), std::path::PathBuf::from("C:\\tmp\\a.txt"));
+        assert_eq!(
+            expand_local_path("/tmp/a.txt"),
+            std::path::PathBuf::from("/tmp/a.txt")
+        );
+        assert_eq!(
+            expand_local_path("C:\\tmp\\a.txt"),
+            std::path::PathBuf::from("C:\\tmp\\a.txt")
+        );
     }
 }

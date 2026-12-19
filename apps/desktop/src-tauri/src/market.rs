@@ -123,7 +123,8 @@ echo "已停止"
         name: "宝塔面板",
         name_en: "BT Panel",
         tagline: "图形化运维面板：站点、数据库、防火墙与计划任务统一在浏览器中管理",
-        tagline_en: "Graphical server panel: sites, databases, firewall and cron jobs, all in the browser.",
+        tagline_en:
+            "Graphical server panel: sites, databases, firewall and cron jobs, all in the browser.",
         category: "panel",
         icon: "baota",
         color: "#20a53a",
@@ -173,6 +174,15 @@ if ! (exec 3<>"/dev/tcp/127.0.0.1/$P") 2>/dev/null; then
 fi
 sleep 1
 echo "$P"
+# 宝塔默认开启安全入口（admin_path.pl，内容形如 /vPavEyLF），只访问根路径会被拒绝，
+# 在 WebView 里表现为空白页 / ERR_EMPTY_RESPONSE。把完整入口地址打印出来，由
+# launch_suffix 解析成实际请求后缀。
+ENT="$(cat /www/server/panel/data/admin_path.pl 2>/dev/null || true)"
+case "$ENT" in
+  /*) ;;
+  *) ENT="/" ;;
+esac
+echo "http://127.0.0.1:$P$ENT"
 "#,
         stop: r#"
 pkill -f '[B]T-Panel' 2>/dev/null || true
@@ -432,7 +442,8 @@ echo "已停止"
         name: "Uptime Kuma",
         name_en: "Uptime Kuma",
         tagline: "自托管监控面板：可用性探测、证书到期提醒与告警推送，单条容器命令部署",
-        tagline_en: "Self-hosted monitoring: uptime checks, certificate expiry, alerts — one docker run.",
+        tagline_en:
+            "Self-hosted monitoring: uptime checks, certificate expiry, alerts — one docker run.",
         category: "monitor",
         icon: "monitor",
         color: "#5cdd8b",
@@ -561,9 +572,39 @@ pub struct MarketState {
     forwards: Arc<Mutex<HashMap<String, ForwardEntry>>>,
 }
 
+impl MarketState {
+    /// 关闭本地转发；`host_id` 为 `None` 时关闭全部（锁库/导入凭据库用），
+    /// 指定主机时只关闭该主机的转发（修改/删除主机用）。
+    pub(crate) async fn stop_forwards(&self, host_id: Option<&str>) {
+        let handles: Vec<forward::ForwardHandle> = {
+            let mut map = self.forwards.lock().await;
+            match host_id {
+                Some(hid) => {
+                    let ids: Vec<String> = map
+                        .iter()
+                        .filter(|(_, f)| f.host_id == hid)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    ids.into_iter()
+                        .filter_map(|id| map.remove(&id).map(|f| f.handle))
+                        .collect()
+                }
+                None => map.drain().map(|(_, f)| f.handle).collect(),
+            }
+        };
+        for h in handles {
+            h.stop().await;
+        }
+    }
+}
+
 fn next_job_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!("job{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "job{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 // ---------------------------------------------------------------- DTO
@@ -729,10 +770,7 @@ fn extract_launch_url(log: &str) -> Option<(u16, String)> {
             let Some(rest_port) = after[close + 1..].strip_prefix(':') else {
                 continue;
             };
-            let digits = rest_port
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
+            let digits = rest_port.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits == 0 {
                 continue;
             }
@@ -747,7 +785,10 @@ fn extract_launch_url(log: &str) -> Option<(u16, String)> {
                         || c == '?'
                         || c == '#'
                         || c.is_whitespace()
-                        || matches!(c, '"' | '\'' | '<' | '>' | '`' | ']' | '}' | ',' | ')' | '(')
+                        || matches!(
+                            c,
+                            '"' | '\'' | '<' | '>' | '`' | ']' | '}' | ',' | ')' | '('
+                        )
                 })
                 .unwrap_or(after.len());
             let authority = &after[..end];
@@ -772,7 +813,8 @@ fn extract_launch_url(log: &str) -> Option<(u16, String)> {
         let tail = &after[auth_end..];
         let url_end = tail
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ']' | '}' | ')' | '(')
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '`' | ']' | '}' | ')' | '(')
             })
             .unwrap_or(tail.len());
         let mut suffix = tail[..url_end]
@@ -907,14 +949,18 @@ pub async fn market_install(
                             let rest = head[nl + 1..].to_string();
                             head_done = true;
                             if !rest.is_empty() {
-                                let _ = market_handle
-                                    .emit("market:output", serde_json::json!({ "jobId": jid, "chunk": rest }));
+                                let _ = market_handle.emit(
+                                    "market:output",
+                                    serde_json::json!({ "jobId": jid, "chunk": rest }),
+                                );
                             }
                         }
                         continue;
                     }
-                    let _ = market_handle
-                        .emit("market:output", serde_json::json!({ "jobId": jid, "chunk": text }));
+                    let _ = market_handle.emit(
+                        "market:output",
+                        serde_json::json!({ "jobId": jid, "chunk": text }),
+                    );
                 }
                 ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
                 ChannelMsg::Eof | ChannelMsg::Close => break,
@@ -1129,6 +1175,20 @@ pub async fn market_stop(
         .await
         .map_err(to_msg)?;
 
+    // 停止脚本失败时不要先拆本地隧道、也不要谎报成功：
+    // 把脚本输出带回去给用户排查（前端仍会用 probe 复核实际运行状态）。
+    if !out.success() {
+        let detail = format!("{}{}", out.stdout_lossy(), out.stderr_lossy());
+        let code = out
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "未知".into());
+        return Err(format!(
+            "停止脚本执行失败（退出码 {code}）：{}",
+            detail.trim()
+        ));
+    }
+
     // 回收该服务名下的转发：先收集 id，再逐个摘除/停止，锁不跨 await 持有
     let ids: Vec<String> = {
         let forwards = market.forwards.lock().await;
@@ -1254,13 +1314,31 @@ mod tests {
         // pgrep -f 会看进程完整命令行：脚本里若出现字面量 "dsh web"，`bash -c <script>`
         // 自身就会被匹配到，导致永远"已在运行"、launch 直接退出不起服务。
         // 必须用 [d]sh 写法规避自匹配。
-        assert!(!app.probe.contains("dsh web"), "probe 脚本不能含字面量 dsh web");
-        assert!(!app.launch.contains("dsh web"), "launch 脚本不能含字面量 dsh web");
-        assert!(!app.stop.contains("dsh web"), "stop 脚本不能含字面量 dsh web");
-        assert!(app.probe.contains("[d]sh"), "probe 应用 [d]sh 写法规避自匹配");
-        assert!(app.launch.contains("[d]sh"), "launch 应用 [d]sh 写法规避自匹配");
+        assert!(
+            !app.probe.contains("dsh web"),
+            "probe 脚本不能含字面量 dsh web"
+        );
+        assert!(
+            !app.launch.contains("dsh web"),
+            "launch 脚本不能含字面量 dsh web"
+        );
+        assert!(
+            !app.stop.contains("dsh web"),
+            "stop 脚本不能含字面量 dsh web"
+        );
+        assert!(
+            app.probe.contains("[d]sh"),
+            "probe 应用 [d]sh 写法规避自匹配"
+        );
+        assert!(
+            app.launch.contains("[d]sh"),
+            "launch 应用 [d]sh 写法规避自匹配"
+        );
         assert!(app.stop.contains("[d]sh"), "stop 应用 [d]sh 写法规避自匹配");
-        assert!(app.stop.contains("pkill -f"), "stop 要真正杀掉 dsh 的 Web 进程");
+        assert!(
+            app.stop.contains("pkill -f"),
+            "stop 要真正杀掉 dsh 的 Web 进程"
+        );
         // 首次启动用 --no-open，避免在远端（无桌面环境）弹浏览器；URL 仍会打印到日志
         assert!(app.launch.contains("--no-open"), "launch 要带 --no-open");
         // 旧进程/手动启动的 dsh 日志里可能没有 token，或 token 已随进程重启失效：
@@ -1294,7 +1372,10 @@ mod tests {
             !app.launch.contains("sleep 4"),
             "不应再用固定 sleep 4 赌冷启动速度"
         );
-        assert!(app.launch.contains("web --no-open >"), "首次启动仍在后台常驻");
+        assert!(
+            app.launch.contains("web --no-open >"),
+            "首次启动仍在后台常驻"
+        );
         // 端口检测 + 常见安装前缀 PATH 补齐都要在
         assert!(app.probe.contains("/dev/tcp/127.0.0.1/3080"));
         assert!(app.launch.contains("/dev/tcp/127.0.0.1/3080"));
@@ -1326,7 +1407,8 @@ mod tests {
         // 宝塔：stdout 最后一行就是端口
         assert_eq!(port_from_log("→ 启动宝塔面板…\n8888\n", 80), 8888);
         // dsh：日志里出现 URL 和数字，但都不是独占一行的纯端口，不能覆盖默认值
-        let dsh_log = "→ 启动 dsh…\n2026-12-15 10:00:00 info listening on http://127.0.0.1:3080\n退出码 0\n";
+        let dsh_log =
+            "→ 启动 dsh…\n2026-12-15 10:00:00 info listening on http://127.0.0.1:3080\n退出码 0\n";
         assert_eq!(port_from_log(dsh_log, 3080), 3080);
         // 普通应用：脚本 echo 的端口
         assert_eq!(port_from_log("3001\n", 80), 3001);
@@ -1389,6 +1471,14 @@ mod tests {
         );
         // 宝塔/nginx：没有 URL → 回退 app.path
         assert_eq!(launch_suffix("已在运行\n8888\n", "/"), "/");
+        // 宝塔安全入口：launch 脚本会追加带入口路径的本地地址
+        assert_eq!(
+            launch_suffix(
+                "→ 启动宝塔面板…\n8888\nhttp://127.0.0.1:8888/vPavEyLF\n",
+                "/"
+            ),
+            "/vPavEyLF"
+        );
         assert_eq!(launch_suffix("", ""), "/");
         assert_eq!(launch_suffix("", "console"), "/console");
     }
@@ -1405,7 +1495,8 @@ mod tests {
         // 独占行优先于 URL
         assert_eq!(port_from_log("8888\nhttp://127.0.0.1:4312/\n", 80), 8888);
         // 补：日期时间等其它数字不误判
-        let dsh_log = "→ 启动 dsh…\n2026-12-15 10:00:00 info listening on http://127.0.0.1:3080\n退出码 0\n";
+        let dsh_log =
+            "→ 启动 dsh…\n2026-12-15 10:00:00 info listening on http://127.0.0.1:3080\n退出码 0\n";
         assert_eq!(port_from_log(dsh_log, 3080), 3080);
         assert_eq!(port_from_log("3001\n", 80), 3001);
         assert_eq!(port_from_log("已在运行\n", 80), 80);
@@ -1418,7 +1509,11 @@ mod tests {
         // `bash -c <script>` 自己也会被匹配到（永远"运行中" / 启动即"已在运行"）。
         // 宝塔与 code-server 已改为端口检测；停止脚本必须用 [B]/[c] 字符类写法。
         for app in APPS {
-            for (name, script) in [("probe", app.probe), ("launch", app.launch), ("stop", app.stop)] {
+            for (name, script) in [
+                ("probe", app.probe),
+                ("launch", app.launch),
+                ("stop", app.stop),
+            ] {
                 assert!(
                     !script.contains("pgrep -f 'BT-Panel'"),
                     "{} {name} 不能 pgrep -f BT-Panel 字面量",
@@ -1457,7 +1552,10 @@ mod tests {
         }
         // 停止脚本里不能再出现裸露的目标字面量，否则 pkill 会把脚本自己也带走
         let baota = APPS.iter().find(|a| a.id == "baota").unwrap();
-        assert!(!baota.stop.contains("BT-Panel"), "baota stop 只能用 [B]T-Panel");
+        assert!(
+            !baota.stop.contains("BT-Panel"),
+            "baota stop 只能用 [B]T-Panel"
+        );
         let cs = APPS.iter().find(|a| a.id == "code-server").unwrap();
         assert!(
             !cs.stop.contains("code-server"),
@@ -1472,11 +1570,21 @@ mod tests {
             .filter(|a| !a.stop.trim().is_empty())
             .map(|a| a.id)
             .collect();
-        for id in ["docker", "baota", "deepseek-harness", "code-server", "uptime-kuma", "nginx"] {
+        for id in [
+            "docker",
+            "baota",
+            "deepseek-harness",
+            "code-server",
+            "uptime-kuma",
+            "nginx",
+        ] {
             assert!(stoppable.contains(&id), "{id} 应配置停止脚本");
         }
         let node = APPS.iter().find(|a| a.id == "node24").unwrap();
-        assert!(node.stop.is_empty(), "纯运行时 node24 没有常驻进程，不应有 stop");
+        assert!(
+            node.stop.is_empty(),
+            "纯运行时 node24 没有常驻进程，不应有 stop"
+        );
         for app in APPS.iter().filter(|a| !a.stop.trim().is_empty()) {
             assert!(
                 app.stop.contains("已停止"),

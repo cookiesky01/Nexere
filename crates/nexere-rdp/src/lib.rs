@@ -12,6 +12,7 @@
 
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -23,6 +24,9 @@ use ironrdp::connector::connection_activation::{
 };
 use ironrdp::connector::{self, ConnectionResult, Credentials, Sequence as _};
 use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::{
+    DisplayControlMonitorLayout, DisplayControlPdu, MonitorLayoutEntry, MonitorOrientation,
+};
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::input::{
     Database as InputDb, MouseButton, MousePosition, Operation, Scancode, WheelRotations,
@@ -31,6 +35,7 @@ use ironrdp::pdu::gcc::KeyboardType;
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp::svc::ChannelFlags;
 use ironrdp::svc::SvcProcessorMessages;
 use ironrdp_cliprdr::{Client as CliprdrClient, Cliprdr};
 use sha2::Digest as _;
@@ -135,6 +140,16 @@ pub enum RdpEvent {
     Closed(String),
 }
 
+/// 一个要上报给远端的显示器布局（像素）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RdpMonitor {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub primary: bool,
+}
+
 /// 上层下发给会话线程的指令。
 #[derive(Debug)]
 pub enum RdpCommand {
@@ -144,6 +159,8 @@ pub enum RdpCommand {
     ReleaseAll,
     /// 请求远端把桌面改成这个尺寸（Display Control 通道）。
     Resize { width: u32, height: u32 },
+    /// 请求远端切换到多显示器布局（Display Control 通道）。
+    Layout { monitors: Vec<RdpMonitor> },
     /// 主动断开。
     Close,
 }
@@ -206,6 +223,11 @@ impl RdpHandle {
         self.send(RdpCommand::Resize { width, height })
     }
 
+    /// 请求远端应用多显示器布局（至少一个 primary，摆放位置由调用方给出）。
+    pub fn layout(&self, monitors: Vec<RdpMonitor>) -> bool {
+        self.send(RdpCommand::Layout { monitors })
+    }
+
     pub fn input(&self, ops: Vec<Operation>) -> bool {
         if ops.is_empty() {
             true
@@ -235,6 +257,74 @@ impl Drop for RdpHandle {
 // 会话主循环
 // ---------------------------------------------------------------------------
 
+/// 把上层给的显示器布局转换为协议 PDU 定义；尺寸自动夹取为协议允许的偶数宽。
+fn build_monitor_layout(monitors: &[RdpMonitor]) -> anyhow::Result<DisplayControlMonitorLayout> {
+    if monitors.is_empty() {
+        return Err(anyhow!("至少需要一个显示器"));
+    }
+    let primaries = monitors.iter().filter(|m| m.primary).count();
+    if primaries != 1 {
+        return Err(anyhow!("必须有且只有一个主显示器"));
+    }
+    let mut entries = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let (w, h) = MonitorLayoutEntry::adjust_display_size(m.width, m.height);
+        let entry = if m.primary {
+            MonitorLayoutEntry::new_primary(w, h)?
+        } else {
+            MonitorLayoutEntry::new_secondary(w, h)?
+        };
+        let (left, top) = if m.primary { (0, 0) } else { (m.left, m.top) };
+        let orientation = if w > h {
+            MonitorOrientation::Landscape
+        } else {
+            MonitorOrientation::Portrait
+        };
+        entries.push(
+            entry
+                .with_position(left, top)?
+                .with_orientation(orientation),
+        );
+    }
+    DisplayControlMonitorLayout::new(&entries).map_err(|e| anyhow!(e))
+}
+
+/// 通过 Display Control 动态虚拟通道发送多显示器布局。
+fn send_monitor_layout<F>(
+    stage: &mut ActiveStage,
+    framed: &mut UpgradedFramed,
+    layout: DisplayControlMonitorLayout,
+    emit: &F,
+) -> anyhow::Result<()>
+where
+    F: Fn(RdpEvent),
+{
+    let channel_id = stage
+        .get_dvc::<DisplayControlClient>()
+        .and_then(|dvc| dvc.channel_id());
+    let Some(channel_id) = channel_id else {
+        emit(RdpEvent::Notice("远端不支持多显示器布局切换".to_string()));
+        return Ok(());
+    };
+    let pdu = DisplayControlPdu::MonitorLayout(layout);
+    let msgs = match ironrdp::dvc::encode_dvc_messages(
+        channel_id,
+        vec![Box::new(pdu)],
+        ChannelFlags::empty(),
+    ) {
+        Ok(msgs) => msgs,
+        Err(e) => {
+            emit(RdpEvent::Notice(format!("多显示器布局编码失败：{e}")));
+            return Ok(());
+        }
+    };
+    match stage.encode_dvc_messages(msgs) {
+        Ok(frame) => framed.write_all(&frame).context("发送多显示器布局失败")?,
+        Err(e) => emit(RdpEvent::Notice(format!("多显示器布局发送失败：{e}"))),
+    }
+    Ok(())
+}
+
 fn run_session<F>(opts: RdpOptions, rx: Receiver<RdpCommand>, emit: &F) -> anyhow::Result<()>
 where
     F: Fn(RdpEvent),
@@ -262,8 +352,13 @@ where
         (None, None)
     };
 
-    let (connection_result, mut framed, fingerprint) =
-        connect(&opts, bridge.as_ref().map(|b| b.processor()), audio_client)?;
+    let display_control_ready = Arc::new(AtomicBool::new(false));
+    let (connection_result, mut framed, fingerprint) = connect(
+        &opts,
+        bridge.as_ref().map(|b| b.processor()),
+        audio_client,
+        Arc::clone(&display_control_ready),
+    )?;
 
     if let Some(err) = audio_error {
         emit(RdpEvent::Notice(format!("远端音频已禁用：{err}")));
@@ -295,6 +390,7 @@ where
     let mut last_emit = Instant::now();
     let emit_interval = Duration::from_millis(40); // ≈25fps，人眼够用，流量可控
     let mut running = true;
+    let mut pending_layout: Option<DisplayControlMonitorLayout> = None;
 
     while running {
         // 1) 先处理上层指令，避免输入延迟被读超时拖住
@@ -332,6 +428,18 @@ where
                         None => emit(RdpEvent::Notice("远端不支持动态分辨率切换".to_string())),
                     }
                 }
+                Ok(RdpCommand::Layout { monitors }) => match build_monitor_layout(&monitors) {
+                    Ok(layout) => {
+                        if display_control_ready.load(Ordering::Relaxed) {
+                            send_monitor_layout(&mut stage, &mut framed, layout, emit)?;
+                        } else {
+                            // Display Control 的 capabilities 还没到：先记住最新布局，
+                            // 主循环检测到通道就绪后再补发，避免客户端在 caps 前发 PDU 被丢弃。
+                            pending_layout = Some(layout);
+                        }
+                    }
+                    Err(e) => emit(RdpEvent::Notice(format!("显示器布局无效：{e}"))),
+                },
                 Ok(RdpCommand::ReleaseAll) => {
                     let events = input_db.release_all();
                     if !events.is_empty() {
@@ -360,6 +468,11 @@ where
         }
         if !running {
             break;
+        }
+        if pending_layout.is_some() && display_control_ready.load(Ordering::Relaxed) {
+            if let Some(layout) = pending_layout.take() {
+                send_monitor_layout(&mut stage, &mut framed, layout, emit)?;
+            }
         }
 
         // 1.5) 剪贴板：远端写下来的内容在桥内部已落到本机，这里只上报规模；
@@ -540,6 +653,15 @@ fn pump_clipboard(
             }
             ClipboardMessage::SendFormatData(data) => processor.submit_format_data(data).ok()?,
             ClipboardMessage::SendInitiatePaste(id) => processor.initiate_paste(id).ok()?,
+            ClipboardMessage::SendInitiateFileCopy(files) => {
+                processor.initiate_file_copy(files).ok()?
+            }
+            ClipboardMessage::SendFileContentsRequest(request) => {
+                processor.request_file_contents(request).ok()?
+            }
+            ClipboardMessage::SendFileContentsResponse(response) => {
+                processor.submit_file_contents(response).ok()?
+            }
             _ => return None,
         }
     };
@@ -680,6 +802,7 @@ fn connect(
     opts: &RdpOptions,
     clip: Option<Cliprdr<CliprdrClient>>,
     audio: Option<ironrdp::rdpsnd::client::Rdpsnd>,
+    display_control_ready: Arc<AtomicBool>,
 ) -> anyhow::Result<(ConnectionResult, UpgradedFramed, Option<String>)> {
     let config = connector_config(opts);
     let addrs = resolve(&opts.host, opts.port)?;
@@ -709,7 +832,10 @@ fn connect(
         connector.static_channels.insert(processor);
     }
 
-    let display_control = DisplayControlClient::new(|_caps| Ok(Vec::new()));
+    let display_control = DisplayControlClient::new(move |_caps| {
+        display_control_ready.store(true, Ordering::Relaxed);
+        Ok(Vec::new())
+    });
     connector
         .static_channels
         .insert(DrdynvcClient::new().with_dynamic_channel(display_control));
@@ -1362,6 +1488,70 @@ mod tests {
             .expect("应回落到第二个可达地址");
         assert_eq!(addr, live_addr);
         accept.join().unwrap();
+    }
+
+    #[test]
+    fn monitor_layout_builds_positions_and_validates() {
+        let monitors = [
+            RdpMonitor {
+                width: 1600,
+                height: 900,
+                left: 0,
+                top: 0,
+                primary: true,
+            },
+            RdpMonitor {
+                width: 1601, // 奇数宽会被自动对齐为偶数
+                height: 900,
+                left: 1600,
+                top: 0,
+                primary: false,
+            },
+            RdpMonitor {
+                width: 1280,
+                height: 720,
+                left: 0,
+                top: 900,
+                primary: false,
+            },
+        ];
+        let layout = build_monitor_layout(&monitors).expect("合法布局应可构建");
+        assert_eq!(layout.monitors().len(), 3);
+        assert!(layout.monitors()[0].is_primary());
+        assert_eq!(layout.monitors()[0].position(), Some((0, 0)));
+        assert_eq!(layout.monitors()[0].dimensions(), (1600, 900));
+        assert!(!layout.monitors()[1].is_primary());
+        assert_eq!(layout.monitors()[1].position(), Some((1600, 0)));
+        assert_eq!(layout.monitors()[1].dimensions(), (1600, 900));
+        assert_eq!(layout.monitors()[2].position(), Some((0, 900)));
+
+        let no_primary = [RdpMonitor {
+            width: 800,
+            height: 600,
+            left: 0,
+            top: 0,
+            primary: false,
+        }];
+        assert!(build_monitor_layout(&no_primary).is_err());
+
+        let two_primaries = [
+            RdpMonitor {
+                width: 800,
+                height: 600,
+                left: 0,
+                top: 0,
+                primary: true,
+            },
+            RdpMonitor {
+                width: 800,
+                height: 600,
+                left: 800,
+                top: 0,
+                primary: true,
+            },
+        ];
+        assert!(build_monitor_layout(&two_primaries).is_err());
+        assert!(build_monitor_layout(&[]).is_err());
     }
 
     #[test]

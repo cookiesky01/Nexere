@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, IS_MOCK } from "../api";
+import type { RdpMonitor } from "../types";
 import { armClipboardClear } from "../clipboard";
 import { t } from "../i18n";
 import { IconAlert, IconClipboard, IconExpand, IconKeyboard, IconPower } from "./Icons";
@@ -50,6 +51,56 @@ const parseRes = (mode: string): { w: number; h: number } => {
   return { w: clampW(w), h: clampH(h) };
 };
 
+type LayoutMode = "single" | "dual-h" | "dual-v" | "triple-h";
+
+const layoutCount = (mode: LayoutMode) => (mode === "single" ? 1 : mode === "triple-h" ? 3 : 2);
+
+/** 根据布局模式与分辨率选项生成显示器列表（第一块为主屏，坐标从 0,0 起）。 */
+const layoutMonitors = (mode: LayoutMode, resMode: string, extra?: { w: number; h: number }): RdpMonitor[] => {
+  const n = layoutCount(mode);
+  let w: number;
+  let h: number;
+  if (resMode !== "follow") {
+    const size = parseRes(resMode);
+    w = size.w;
+    h = size.h;
+  } else if (extra) {
+    w = extra.w;
+    h = extra.h;
+  } else {
+    w = 1600;
+    h = 900;
+  }
+  // 固定分辨率：每块屏都是所选分辨率；跟随窗口：把窗口总尺寸切给各屏
+  if (resMode === "follow") {
+    if (mode === "dual-h") w = clampW(w / 2);
+    if (mode === "triple-h") w = clampW(w / 3);
+    if (mode === "dual-v") h = clampH(h / 2);
+  }
+  const monitors: RdpMonitor[] = [];
+  for (let i = 0; i < n; i++) {
+    const horizontal = mode === "dual-h" || mode === "triple-h";
+    monitors.push({
+      width: w,
+      height: h,
+      left: horizontal ? w * i : 0,
+      top: horizontal ? 0 : h * i,
+      primary: i === 0,
+    });
+  }
+  return monitors;
+};
+
+const monitorsTotal = (monitors: RdpMonitor[]): { w: number; h: number } => {
+  let maxX = 0;
+  let maxY = 0;
+  for (const m of monitors) {
+    maxX = Math.max(maxX, m.left + m.width);
+    maxY = Math.max(maxY, m.top + m.height);
+  }
+  return { w: maxX, h: maxY };
+};
+
 export default function RdpView({ hostId, onError }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -66,8 +117,9 @@ export default function RdpView({ hostId, onError }: Props) {
   const [mode, setMode] = useState<Mode>("fit");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fingerprint, setFingerprint] = useState<string>("");
-  // 远端剪贴板落到本机时的浮层提示（只显示规模，不显示内容）
-  const [clipChars, setClipChars] = useState(0);
+  // 远端剪贴板落到本机时的浮层提示（只显示规模/类型，不显示内容）
+  // null = 不显示；>0 = 文本字符数；0 = 图片
+  const [clipToast, setClipToast] = useState<number | null>(null);
   const clipTimer = useRef<number | undefined>(undefined);
   // 重连序号：断开后点"重新连接"时 +1，整个会话 effect 重建
   const [generation, setGeneration] = useState(0);
@@ -87,14 +139,14 @@ export default function RdpView({ hostId, onError }: Props) {
 
   // 远端剪贴板落地提示：2.2 秒后自动消失
   const flashClipboard = useCallback((chars: number) => {
-    setClipChars(chars);
+    setClipToast(chars);
     window.clearTimeout(clipTimer.current);
-    clipTimer.current = window.setTimeout(() => setClipChars(0), 2200);
+    clipTimer.current = window.setTimeout(() => setClipToast(null), 2200);
   }, []);
   // 断开/重连/卸载时立刻收掉剪贴板提示，避免旧会话的提示挂在新会话上
   const clearClipToast = useCallback(() => {
     window.clearTimeout(clipTimer.current);
-    setClipChars(0);
+    setClipToast(null);
   }, []);
   // 容器尺寸：fit 模式下用它算等比缩放，避免依赖 object-fit（不同 WebView 表现不一致）
   const [box, setBox] = useState({ w: 0, h: 0 });
@@ -104,8 +156,14 @@ export default function RdpView({ hostId, onError }: Props) {
   const [resMode, setResMode] = useState("1600x900");
   const resModeRef = useRef(resMode);
   resModeRef.current = resMode;
+  // 多显示器布局：单屏 / 双屏左右 / 双屏上下 / 三屏左右
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>("single");
+  const layoutModeRef = useRef(layoutMode);
+  layoutModeRef.current = layoutMode;
   // 连接还没就绪时选了分辨率：先记下，ready 后补发一次
   const pendingResRef = useRef<{ w: number; h: number } | null>(null);
+  // 本次会话是否已经推送过多屏布局（避免服务端每次 Ready 触发重复发送）
+  const layoutPushedRef = useRef(false);
   const resTimer = useRef<number | undefined>(undefined);
 
   const applyResize = useCallback((w: number, h: number) => {
@@ -115,18 +173,26 @@ export default function RdpView({ hostId, onError }: Props) {
     api.rdpResize(id, clampW(w), clampH(h)).catch(() => {});
   }, []);
 
-  /** 当前应使用的远端分辨率：固定值取选项；跟随时用可见容器 × DPR（对齐物理像素） */
-  const currentTarget = useCallback((): { w: number; h: number } => {
+  /** 当前应使用的显示器布局与合并桌面尺寸（固定值取选项；跟随时用可见容器 × DPR） */
+  const currentLayout = useCallback((): { monitors: RdpMonitor[]; total: { w: number; h: number } } => {
+    const mode = layoutModeRef.current;
     const m = resModeRef.current;
-    if (m !== "follow") return parseRes(m);
-    const el = stageRef.current;
-    const dpr = window.devicePixelRatio || 1;
-    const cw = el?.clientWidth || 0;
-    const ch = el?.clientHeight || 0;
-    if (cw > 0 && ch > 0) return { w: clampW(cw * dpr), h: clampH(ch * dpr) };
-    // 标签页隐藏 / 窗口最小化时是 0×0：先退回 1600×900，等可见后由 ResizeObserver 校正
-    return { w: 1600, h: 900 };
+    let monitors: RdpMonitor[];
+    if (m !== "follow") {
+      monitors = layoutMonitors(mode, m);
+    } else {
+      const el = stageRef.current;
+      const dpr = window.devicePixelRatio || 1;
+      const cw = el?.clientWidth || 0;
+      const ch = el?.clientHeight || 0;
+      // 标签页隐藏 / 窗口最小化时是 0×0：先退回 1600×900，等可见后由 ResizeObserver 校正
+      const base = cw > 0 && ch > 0 ? { w: clampW(cw * dpr), h: clampH(ch * dpr) } : { w: 1600, h: 900 };
+      monitors = layoutMonitors(mode, m, base);
+    }
+    return { monitors, total: monitorsTotal(monitors) };
   }, []);
+  /** 当前应使用的远端合并分辨率 */
+  const currentTarget = useCallback((): { w: number; h: number } => currentLayout().total, [currentLayout]);
 
   /** 把键盘焦点交给画布（只在画布可见、页面可见时） */
   const focusCanvas = useCallback(() => {
@@ -152,11 +218,20 @@ export default function RdpView({ hostId, onError }: Props) {
       if (!el.isConnected || el.clientWidth <= 0 || el.clientHeight <= 0) return;
       resTimer.current = window.setTimeout(() => {
         if (!el.isConnected || el.clientWidth <= 0 || el.clientHeight <= 0) return;
-        const target = currentTarget();
+        const layout = currentLayout();
+        const target = layout.total;
         const cur = dimsRef.current;
-        // 远端已经是这个尺寸（例如刚按跟随尺寸 open）就不再重复 resize
+        // 远端已经是这个尺寸（例如刚按跟随尺寸 open）就不再重复 resize/重复发布局
         if (target.w === cur.w && target.h === cur.h) return;
-        applyResize(target.w, target.h);
+        if (layoutModeRef.current === "single") {
+          applyResize(target.w, target.h);
+        } else {
+          const id = idRef.current;
+          if (id) {
+            layoutPushedRef.current = true;
+            api.rdpLayout(id, layout.monitors).catch(() => {});
+          }
+        }
       }, 800);
     };
 
@@ -167,7 +242,7 @@ export default function RdpView({ hostId, onError }: Props) {
       ro.disconnect();
       window.clearTimeout(resTimer.current);
     };
-  }, [resMode, ready, applyResize, currentTarget, dpr]);
+  }, [resMode, ready, applyResize, currentLayout, dpr]);
 
   // 容器尺寸变化 → 重新计算缩放
   useEffect(() => {
@@ -385,6 +460,15 @@ export default function RdpView({ hostId, onError }: Props) {
           if (pending && (pending.w !== data.w || pending.h !== data.h)) {
             applyResize(pending.w, pending.h);
           }
+          // 多屏：连接刚就绪（或远端重新激活）后把当前显示器布局发给服务端；
+          // 后端在 Display Control caps 到达前会先排队，不会丢。
+          if (layoutModeRef.current !== "single" && !layoutPushedRef.current) {
+            const sid = idRef.current;
+            if (sid) {
+              layoutPushedRef.current = true;
+              api.rdpLayout(sid, currentLayout().monitors).catch(() => {});
+            }
+          }
           break;
         }
         case "fingerprint":
@@ -533,6 +617,7 @@ export default function RdpView({ hostId, onError }: Props) {
     flashClipboard,
     clearClipToast,
     applyResize,
+    currentLayout,
     currentTarget,
   ]);
 
@@ -918,6 +1003,32 @@ export default function RdpView({ hostId, onError }: Props) {
         </span>
         <span className="spacer" />
         <select
+          className="rdp-res rdp-layout"
+          title={t("显示器布局")}
+          value={layoutMode}
+          onChange={(e) => {
+            const v = e.target.value as LayoutMode;
+            setLayoutMode(v);
+            layoutModeRef.current = v;
+            focusCanvas();
+            const layout = currentLayout();
+            const size = layout.total;
+            pendingResRef.current = size;
+            if (idRef.current && readyRef.current) {
+              if (v === "single") applyResize(size.w, size.h);
+              else {
+                layoutPushedRef.current = true;
+                api.rdpLayout(idRef.current, layout.monitors).catch(() => {});
+              }
+            }
+          }}
+        >
+          <option value="single">{t("单屏")}</option>
+          <option value="dual-h">{t("双屏（左右）")}</option>
+          <option value="dual-v">{t("双屏（上下）")}</option>
+          <option value="triple-h">{t("三屏（左右）")}</option>
+        </select>
+        <select
           className="rdp-res"
           title={t("远端桌面分辨率")}
           value={resMode}
@@ -926,11 +1037,17 @@ export default function RdpView({ hostId, onError }: Props) {
             setResMode(v);
             resModeRef.current = v;
             focusCanvas();
-            const size = v === "follow" ? currentTarget() : parseRes(v);
-            if (!size) return;
+            const layout = currentLayout();
+            const size = layout.total;
             // 未连接时记下来，等 ready 后补发；已连接则立即改远端分辨率
             pendingResRef.current = size;
-            if (idRef.current && readyRef.current) applyResize(size.w, size.h);
+            if (idRef.current && readyRef.current) {
+              if (layoutModeRef.current === "single") applyResize(size.w, size.h);
+              else {
+                layoutPushedRef.current = true;
+                api.rdpLayout(idRef.current, layout.monitors).catch(() => {});
+              }
+            }
           }}
         >
           <option value="1280x720">1280 × 720</option>
@@ -999,10 +1116,16 @@ export default function RdpView({ hostId, onError }: Props) {
         />
       </div>
 
-      {clipChars > 0 && (
+      {clipToast !== null && (
         <div className="rdp-toast" role="status">
           <IconClipboard size={14} />
-          <span>{t("已将远端剪贴板同步至本机 · {n} 字符", { n: clipChars })}</span>
+          <span>
+            {clipToast > 0
+              ? t("已将远端剪贴板同步至本机 · {n} 字符", { n: clipToast })
+              : clipToast < 0
+                ? t("已将远端文件同步到本机剪贴板，可直接粘贴")
+                : t("已将远端剪贴板图片同步至本机")}
+          </span>
         </div>
       )}
 

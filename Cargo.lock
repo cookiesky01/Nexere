@@ -2737,6 +2737,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "clipboard-win",
  "cpal",
  "ironrdp",
  "ironrdp-blocking",
@@ -2754,8 +2755,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexere-remote"
+version = "0.10.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "arboard",
+ "base64 0.22.1",
+ "dirs",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "png",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "nexere-ssh-cli"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2769,11 +2791,12 @@ dependencies = [
 
 [[package]]
 name = "nexere-ssh-core"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "des 0.8.1",
  "dirs",
+ "flate2",
  "futures",
  "hex",
  "png",
@@ -2792,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "nexere-ssh-vault"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -2806,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "nexere-web"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5912,6 +5935,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eee64e8620caa64914d669b1f68f858aaff54e2d0f9ad3b30a613b58a1baa83e"
 dependencies = [
  "curve25519-dalek 5.0.0-rc.1",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
  "zeroize",
 ]

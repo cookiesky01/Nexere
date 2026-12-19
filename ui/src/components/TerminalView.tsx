@@ -28,6 +28,7 @@ import { api } from "../api";
 import { copyText, readClipboard } from "../clipboard";
 import type { Settings } from "../types";
 import { useT } from "../i18n";
+import { loadSettings } from "../theme";
 import MetricsBar from "./MetricsBar";
 import {
   IconCheck,
@@ -122,7 +123,7 @@ const DANGER_PATTERNS: { re: RegExp; why: string }[] = [
  * 两套 16 色。暗色偏冷（#0d1117 系），亮色用 GitHub 那套浅底深字，
  * 都保证 ANSI 红/绿/黄在白底或黑底上对比度 ≥ 4.5。
  */
-const THEMES: Record<Settings["theme"], Record<string, string>> = {
+const BASE_THEMES: Record<"dark" | "light", Record<string, string>> = {
   dark: {
     background: "#0d1117",
     foreground: "#c9d1d9",
@@ -173,6 +174,22 @@ const THEMES: Record<Settings["theme"], Record<string, string>> = {
   },
 };
 
+const THEMES: Record<Settings["theme"], Record<string, string>> = {
+  ...BASE_THEMES,
+  "high-contrast": {
+    ...BASE_THEMES.dark,
+    background: "#000000",
+    foreground: "#ffffff",
+    cursor: "#ffd400",
+    cursorAccent: "#000000",
+    selectionBackground: "#0000cc",
+    selectionInactiveBackground: "#000080",
+    brightBlack: "#a8a8a8",
+    white: "#ffffff",
+    brightWhite: "#ffffff",
+  },
+};
+
 const FONT_STACK =
   '"JetBrains Mono", "SF Mono", Menlo, Consolas, "PingFang SC", monospace';
 
@@ -212,6 +229,7 @@ export default function TerminalView({
     bytes: number;
     message: string;
   } | null>(null);
+  const [zmodemUploadBusy, setZmodemUploadBusy] = useState(false);
   /** AI 命令行助手 */
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("");
@@ -484,7 +502,8 @@ export default function TerminalView({
       .onZmodem(sessionId, (e) => {
         if (disposed) return;
         setZev(e);
-        if (e.kind === "done") setTimeout(() => setZev(null), 9000);
+        if (e.kind === "done" || e.kind === "sent") setTimeout(() => setZev(null), 9000);
+        if (e.kind === "upload") setTimeout(() => setZev(null), 30000);
         if (e.kind === "error") setTimeout(() => setZev(null), 12000);
       })
       .then((un) => {
@@ -981,6 +1000,43 @@ export default function TerminalView({
               size: `${(zev.bytes / 1024).toFixed(0)} KB`,
               path: zev.path,
             })}
+          {zev.kind === "upload" && (
+            <>
+              {t("对端正在等待接收文件（rz）")}
+              <button
+                className="zmodem-act"
+                data-testid="zmodem-upload"
+                disabled={zmodemUploadBusy}
+                onClick={() => {
+                  setZmodemUploadBusy(true);
+                  api
+                    .zmodemUploadPick(sessionId)
+                    .catch((e) =>
+                      setZev({
+                        kind: "error",
+                        name: "",
+                        path: "",
+                        bytes: 0,
+                        message: String(e),
+                      })
+                    )
+                    .finally(() => setZmodemUploadBusy(false));
+                }}
+              >
+                {t("选择要发送的文件")}
+              </button>
+            </>
+          )}
+          {zev.kind === "sending" &&
+            t("正在发送 {name}（{size}）", {
+              name: zev.name,
+              size: `${(zev.bytes / 1024).toFixed(0)} KB`,
+            })}
+          {zev.kind === "sent" &&
+            t("已发送 {name}（{size}）", {
+              name: zev.name,
+              size: `${(zev.bytes / 1024).toFixed(0)} KB`,
+            })}
           {zev.kind === "error" && t("ZMODEM 传输失败：{m}", { m: zev.message })}
           <button className="zmodem-x" onClick={() => setZev(null)}>
             ×
@@ -1011,9 +1067,7 @@ export default function TerminalView({
                 setAiErr(null);
                 setAiOut(null);
                 try {
-                  const st = JSON.parse(
-                    localStorage.getItem("nexere.settings") || "{}"
-                  ) as { aiBaseUrl?: string; aiModel?: string };
+                  const st = loadSettings();
                   const key = await api.secretGet("aiKey");
                   const cmd = await api.aiSuggest({
                     baseUrl: st.aiBaseUrl || "",
@@ -1038,9 +1092,7 @@ export default function TerminalView({
                 setAiErr(null);
                 setAiOut(null);
                 try {
-                  const st = JSON.parse(
-                    localStorage.getItem("nexere.settings") || "{}"
-                  ) as { aiBaseUrl?: string; aiModel?: string };
+                  const st = loadSettings();
                   const key = await api.secretGet("aiKey");
                   const cmd = await api.aiSuggest({
                     baseUrl: st.aiBaseUrl || "",

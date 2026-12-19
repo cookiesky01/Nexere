@@ -9,10 +9,13 @@
  */
 import { copyText } from "./clipboard";
 import type {
+  RdpKnownHost,
+  RdpMonitor,
   AuditEntry,
   Bookmark,
   FindHit,
   UpdateInfo,
+  UpdateProgress,
   LiveMetrics,
   ZmodemEvent,
   BatchDone,
@@ -30,6 +33,10 @@ import type {
   Metrics,
   Preview,
   RemoteEntry,
+  RemoteClientEvent,
+  RemoteInput,
+  RemoteShareEvent,
+  RemoteShareInfo,
   SerialPortInfo,
   SerialSpec,
   SshConfigReport,
@@ -134,6 +141,7 @@ export const api = {
 
   /** 建连并返回 sessionId */
   connect: (hostId: string) => invoke<string>("ssh_connect", { hostId }),
+  localShellOpen: () => invoke<string>("local_shell_open"),
 
   /**
    * Telnet 会话。
@@ -166,6 +174,9 @@ export const api = {
 
   serialConfig: (sessionId: string, spec: SerialSpec) =>
     invoke<void>("serial_config", { sessionId, spec }),
+
+  zmodemUploadPick: (sessionId: string) =>
+    invoke<void>("zmodem_upload_pick", { sessionId }),
 
   write: (sessionId: string, data: string) =>
     serialSessions.has(sessionId)
@@ -262,6 +273,13 @@ export const api = {
   checkUpdate: (repo: string, current: string) =>
     invoke<UpdateInfo>("check_update", { repo, current }),
 
+  /** 下载最新安装包、校验 SHA-256 后静默覆盖安装并重启（成功后进程会退出） */
+  applyUpdate: (repo: string, current: string) =>
+    invoke<void>("apply_update", { repo, current }),
+
+  onUpdateProgress: (cb: (p: UpdateProgress) => void) =>
+    listen("update://progress", (p) => cb(p as UpdateProgress)),
+
   /** 自然语言转命令。只返回建议，不执行 */
   aiSuggest: (p: {
     baseUrl: string;
@@ -275,6 +293,26 @@ export const api = {
     invoke<void>("sync_push", { url, user, pass, payload }),
   syncPull: (url: string, user: string, pass: string) =>
     invoke<string>("sync_pull", { url, user, pass }),
+  syncS3Push: (
+    endpoint: string,
+    region: string,
+    bucket: string,
+    key: string,
+    access: string,
+    secret: string,
+    payload: string,
+  ) => invoke<void>("sync_s3_push", { endpoint, region, bucket, key, access, secret, payload }),
+  syncS3Pull: (
+    endpoint: string,
+    region: string,
+    bucket: string,
+    key: string,
+    access: string,
+    secret: string,
+  ) => invoke<string>("sync_s3_pull", { endpoint, region, bucket, key, access, secret }),
+  syncFolderPush: (path: string, payload: string) =>
+    invoke<void>("sync_folder_push", { path, payload }),
+  syncFolderPull: (path: string) => invoke<string>("sync_folder_pull", { path }),
 
   /** 本地文件 ↔ Base64，供"自带 WebDAV 同步"搬运加密备份 */
   fileToB64: (path: string) => invoke<string>("file_to_b64", { path }),
@@ -414,9 +452,16 @@ export const api = {
   rdpResize: (id: number, width: number, height: number) =>
     invoke<void>("rdp_resize", { id, width, height }),
 
+  /** 请求远端应用多显示器布局；需存在且仅存在一个 primary */
+  rdpLayout: (id: number, monitors: RdpMonitor[]) =>
+    invoke<void>("rdp_layout", { id, monitors }),
+
   /** 首次信任 / 用户确认新指纹后记录某台主机的 RDP 证书指纹 */
   rdpTrust: (hostId: string, fingerprint: string) =>
     invoke<string>("rdp_trust_fingerprint", { hostId, fingerprint }),
+  rdpKnownHosts: () => invoke<RdpKnownHost[]>("rdp_known_hosts"),
+  rdpForgetHost: (host: string, port: number) =>
+    invoke<boolean>("rdp_forget_host", { host, port }),
 
   /** 服务器证书指纹与记录不一致（连接已在发送凭据前中止） */
   onRdpCertMismatch: (cb: (id: number, expected: string, actual: string) => void): Promise<Unlisten> =>
@@ -603,22 +648,79 @@ export const api = {
       cb(jobId, code, error);
     }),
 
+  // ---- 远程协助（屏幕共享 + 控制端 + 剪贴板/文件） ----
+  remoteShareStart: (
+    allowInput: boolean,
+    allowClipboard: boolean,
+    maxFps: number,
+    relayAddr: string,
+    scalePercent: number,
+    requireApproval: boolean,
+    maxKbps: number,
+    allowAudio = false,
+  ) =>
+    invoke<RemoteShareInfo>("remote_share_start", {
+      allowInput,
+      allowClipboard,
+      maxFps,
+      relayAddr,
+      scalePercent,
+      requireApproval,
+      maxKbps,
+      allowAudio,
+    }),
+  remoteShareApproval: (approve: boolean) =>
+    invoke<void>("remote_share_approval", { approve }),
+  remoteShareStop: () => invoke<void>("remote_share_stop"),
+  remoteConnect: (code: string, clipboardSync: boolean, playAudio = false) =>
+    invoke<void>("remote_connect", { code, clipboardSync, playAudio }),
+  remoteDisconnect: () => invoke<void>("remote_disconnect"),
+  remoteSendInput: (event: RemoteInput) => invoke<void>("remote_send_input", { event }),
+  remoteSendFiles: (paths: string[]) => invoke<void>("remote_send_files", { paths }),
+  remoteShareSendFiles: (paths: string[]) => invoke<void>("remote_share_send_files", { paths }),
+  remotePickFiles: (folders: boolean, title: string) =>
+    invoke<string[]>("remote_pick_files", { folders, title }),
+  remoteSaveCapture: (data: string, kind: "screenshot" | "recording") =>
+    invoke<string>("remote_save_capture", { data, kind }),
+  remoteStatus: () =>
+    invoke<[RemoteShareInfo | null, boolean]>("remote_status"),
+  onRemoteShare: (cb: (event: RemoteShareEvent) => void): Promise<Unlisten> =>
+    listen("remote://share-event", (p) => cb(p as RemoteShareEvent)),
+  onRemoteClient: (cb: (event: RemoteClientEvent) => void): Promise<Unlisten> =>
+    listen("remote://client-event", (p) => cb(p as RemoteClientEvent)),
+
   onSystemDrag: (
-    cb: (phase: "enter" | "over" | "leave" | "drop", paths: string[]) => void
+    cb: (
+      phase: "enter" | "over" | "leave" | "drop",
+      paths: string[],
+      position?: { x: number; y: number }
+    ) => void
   ): Promise<Unlisten> => {
     if (!isTauri) {
       // 演示模式：用自定义事件模拟“从资源管理器拖入”，便于前端探针验证
-      const onDrop = (e: Event) => cb("drop", ((e as CustomEvent).detail as string[]) ?? []);
+      const onDrop = (e: Event) => {
+        const detail = (e as CustomEvent).detail;
+        if (Array.isArray(detail)) {
+          cb("drop", detail as string[]);
+        } else if (detail && typeof detail === "object") {
+          const d = detail as { paths?: string[]; x?: number; y?: number };
+          const pos =
+            typeof d.x === "number" && typeof d.y === "number" ? { x: d.x, y: d.y } : undefined;
+          cb("drop", d.paths ?? [], pos);
+        }
+      };
       window.addEventListener("nexere:mock-sysdrop", onDrop);
       return Promise.resolve(() => window.removeEventListener("nexere:mock-sysdrop", onDrop));
     }
     return import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
       getCurrentWebview().onDragDropEvent((event) => {
         const p = event.payload;
-        if (p.type === "drop") cb("drop", p.paths);
-        else if (p.type === "enter") cb("enter", p.paths);
+        const pos = (p as { position?: { x: number; y: number } }).position;
+        const position = pos ? { x: pos.x, y: pos.y } : undefined;
+        if (p.type === "drop") cb("drop", p.paths, position);
+        else if (p.type === "enter") cb("enter", p.paths, position);
         else if (p.type === "leave") cb("leave", []);
-        else cb("over", []);
+        else cb("over", [], position);
       })
     );
   },
@@ -1199,6 +1301,10 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
         // 模拟后端剪贴板桥：写入系统剪贴板后通知前端重新计时自动清空
         setTimeout(() => emitMock("rdp://clipboard", { id, chars: 16 }), 30);
       }
+      if (ops.some((op) => op.t === "pasteFiles") && mockRdpSessions.has(id)) {
+        // 演示模式：-1 表示远端文件列表已写入本机剪贴板
+        setTimeout(() => emitMock("rdp://clipboard", { id, chars: -1 }), 30);
+      }
       return Promise.resolve();
     }
     case "rdp_resize": {
@@ -1214,6 +1320,27 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
       }
       return Promise.resolve();
     }
+    case "rdp_layout": {
+      const id = Number(args?.id);
+      const s = mockRdpSessions.get(id);
+      const monitors = (args?.monitors ?? []) as RdpMonitor[];
+      if (s && monitors.length > 0) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const m of monitors) {
+          minX = Math.min(minX, m.left);
+          minY = Math.min(minY, m.top);
+          maxX = Math.max(maxX, m.left + m.width);
+          maxY = Math.max(maxY, m.top + m.height);
+        }
+        const width = Math.min(8192, Math.max(200, Math.round(maxX - minX) & ~1));
+        const height = Math.min(8192, Math.max(200, Math.round(maxY - minY)));
+        s.width = width;
+        s.height = height;
+        // 与期望的后端行为一致：布局生效后重新发 ready，前端按合并桌面重建画布
+        setTimeout(() => emitMock("rdp://ready", { id, width, height }), 30);
+      }
+      return Promise.resolve();
+    }
     case "rdp_close": {
       const id = Number(args?.id);
       if (mockRdpSessions.delete(id)) {
@@ -1223,6 +1350,12 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
     }
     case "rdp_trust_fingerprint":
       return Promise.resolve(args?.fingerprint ?? "");
+    case "rdp_known_hosts":
+      return Promise.resolve([
+        { key: "10.0.5.20:3389", fingerprint: "SHA256:9f2c1d7b4e5a8c3f6b0d2e7a1c4f8b3d5e9a2c7f" },
+      ]);
+    case "rdp_forget_host":
+      return Promise.resolve(true);
 
     // Telnet：演示模式回一个登录提示符，并让 write 有回显
     case "telnet_connect": {
@@ -1488,6 +1621,27 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
       }, 150);
       return Promise.resolve(id);
     }
+    case "zmodem_upload_pick":
+      return undefined;
+    case "local_shell_open": {
+      const id = "local-" + Math.random().toString(36).slice(2);
+      const push = (data: string) => emitMock(`ssh://data/${id}`, data);
+      mockSessions.set(id, (data: string) => {
+        const cmd = data.replace(/[\r\n]+/g, "");
+        push(
+          (cmd ? `\r\n\x1b[38;5;39m${cmd}\x1b[0m\r\n` : "") +
+            "\x1b[38;5;39mPS C:\\Users\\demo>\x1b[0m ",
+        );
+      });
+      setTimeout(() => {
+        push(
+          "Windows PowerShell\r\nCopyright (C) Microsoft Corporation. 保留所有权利。\r\n\r\n" +
+            "尝试新的跨平台 PowerShell https://aka.ms/pscore6\r\n\r\n" +
+            "\x1b[38;5;39mPS C:\\Users\\demo>\x1b[0m ",
+        );
+      }, 150);
+      return Promise.resolve(id);
+    }
     case "ssh_write":
       mockSessions.get(args?.sessionId as string)?.(args?.data as string);
       return Promise.resolve();
@@ -1527,6 +1681,63 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
         ]
       );
     }
+    case "remote_share_start": {
+      const relayAddr = String(args?.relayAddr ?? "").trim();
+      let relayHost: string | null = null;
+      let relayPort: number | null = null;
+      if (relayAddr && relayAddr.includes(":")) {
+        const cut = relayAddr.lastIndexOf(":");
+        relayHost = relayAddr.slice(0, cut).replace(/^\[|\]$/g, "");
+        relayPort = Number(relayAddr.slice(cut + 1)) || 7443;
+      }
+      return Promise.resolve({
+        host: relayHost ?? "192.168.1.20",
+        port: relayPort ?? 53210,
+        authCode: "ABCD-EFGH",
+        codeString: relayHost
+          ? "NXR2-TW9jay1yZWxheS1jb2Rl"
+          : "NXR1-MTkyLjE2OC4xLjIwOjUzMjEwOkFCQ0QtRUZHSA",
+        allowInput: Boolean(args?.allowInput),
+        allowClipboard: Boolean(args?.allowClipboard),
+        maxFps: Number(args?.maxFps) || 30,
+        relay: Boolean(relayHost),
+        relayHost,
+        relayPort,
+      } as RemoteShareInfo);
+    }
+    case "remote_share_stop":
+    case "remote_share_approval":
+    case "remote_disconnect":
+      return Promise.resolve();
+    case "remote_send_files":
+    case "remote_share_send_files":
+      return Promise.resolve();
+    case "remote_save_capture": {
+      const kind = args?.kind === "recording" ? "webm" : "png";
+      return Promise.resolve(`C:/Users/Public/Downloads/NexereRemote/远程协助-demo.${kind}`);
+    }
+    case "remote_pick_files": {
+      const folders = Boolean(args?.folders);
+      return Promise.resolve(
+        folders
+          ? ["C:/Users/Public/Documents/Nexere 演示文件夹"]
+          : [
+              "C:/Users/Public/Documents/演示报告.pdf",
+              "C:/Users/Public/Documents/发布记录.txt",
+            ]
+      );
+    }
+    case "remote_connect": {
+      const code = String(args?.code ?? "").trim();
+      if (!/^NXR[12]-[A-Za-z0-9_-]+$/.test(code)) {
+        return Promise.reject(new Error("连接码格式不正确，请确认已完整复制"));
+      }
+      return Promise.resolve();
+    }
+    case "remote_send_input":
+      return Promise.resolve();
+    case "remote_status":
+      return Promise.resolve([null, false]);
     case "market_apps":
       return Promise.resolve(
         MOCK_MARKET.map((a) => ({
@@ -1587,7 +1798,9 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
         closeToTray: true,
         clipboardClearSecs: 0,
         rdpClipboard: true,
-  rdpAudio: true,
+        rdpAudio: true,
+        x11Forward: false,
+        x11Display: "127.0.0.1:0",
       } as ServerSettings);
     case "settings_set":
       return Promise.resolve();
@@ -1756,6 +1969,8 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
     case "bookmarks_set":
     case "secret_set":
     case "sync_push":
+    case "sync_s3_push":
+    case "sync_folder_push":
       return Promise.resolve();
     case "audit_tail":
       return Promise.resolve([
@@ -1849,19 +2064,66 @@ function mockInvoke(cmd: string, args?: Record<string, unknown>): unknown {
         },
       ] as Bookmark[]);
     case "check_update": {
-      const cur = String(args?.current ?? "0.9.4");
+      const cur = String(args?.current ?? "0.10.0");
       const repo = String(args?.repo ?? "cookiesky01/Nexere");
+      // 演示模式：?update=1 时模拟一个可自动更新的新版本，便于验证更新界面
+      const params = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
+      const demo = !!params?.has("update");
+      const portable = !!params?.has("portable");
+      if (demo) {
+        return Promise.resolve({
+          current: cur,
+          latest: "0.11.0",
+          url: `https://github.com/${repo}/releases`,
+          notes: "演示模式：模拟的新版本说明。",
+          hasUpdate: true,
+          assetName: "Nexere_0.11.0_x64-setup.exe",
+          assetUrl: "https://example.invalid/Nexere_0.11.0_x64-setup.exe",
+          assetSize: 4496828,
+          sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          canAutoUpdate: true,
+          installed: !portable,
+        } as UpdateInfo);
+      }
       return Promise.resolve({
         current: cur,
         latest: cur,
         url: `https://github.com/${repo}/releases`,
         notes: "",
         hasUpdate: false,
+        assetName: "",
+        assetUrl: "",
+        assetSize: 0,
+        sha256: "",
+        canAutoUpdate: false,
+        installed: true,
       } as UpdateInfo);
+    }
+    case "apply_update": {
+      const total = 4496828;
+      const version = "0.11.0";
+      return (async () => {
+        emitMock("update://progress", { phase: "checking", version: "", downloaded: 0, total: 0 });
+        for (const ratio of [0.12, 0.45, 0.8, 1]) {
+          await new Promise((r) => setTimeout(r, 120));
+          emitMock("update://progress", {
+            phase: "downloading",
+            version,
+            downloaded: Math.round(total * ratio),
+            total,
+          });
+        }
+        emitMock("update://progress", { phase: "verifying", version, downloaded: total, total });
+        await new Promise((r) => setTimeout(r, 120));
+        emitMock("update://progress", { phase: "installing", version, downloaded: total, total });
+        await new Promise((r) => setTimeout(r, 180));
+      })();
     }
     case "ai_suggest":
       return Promise.resolve("systemctl status nginx --no-pager");
     case "sync_pull":
+    case "sync_s3_pull":
+    case "sync_folder_pull":
       return Promise.resolve("");
     case "secret_get":
       return Promise.resolve("");

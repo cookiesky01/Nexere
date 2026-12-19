@@ -29,6 +29,8 @@ import Preview from "./Preview";
 import { BookmarkBar } from "./ProPanels";
 import {
   IconAlert,
+  IconArrowLeft,
+  IconArrowRight,
   IconArrowUp,
   IconCheck,
   IconSearch,
@@ -40,6 +42,7 @@ import {
   IconGrid,
   IconList,
   IconFolderPlus,
+  IconFolder,
   IconPaste,
   IconPencil,
   IconRefresh,
@@ -62,6 +65,8 @@ interface Props {
   onTogglePreview: () => void;
   /** 当前是否是这个标签页的可见内容：隐藏的常驻标签不响应系统拖入 */
   active?: boolean;
+  /** 预览区是否有未保存草稿：关闭标签/窗口前由 App 做确认 */
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const CONFLICT_KEY = "nexere.conflict";
@@ -72,6 +77,21 @@ function loadConflict(): ConflictPolicy {
 }
 
 /** 路径拼接：同时兼容 Windows 的 `\` 和 POSIX 的 `/`。 */
+/** 同名时按后端一致规则生成 `a (1).txt` / `a (2).txt` */
+function uniqueFileName(name: string, existing: Set<string>): string {
+  if (!existing.has(name)) return name;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  let n = 1;
+  let candidate = `${stem} (${n})${ext}`;
+  while (existing.has(candidate)) {
+    n += 1;
+    candidate = `${stem} (${n})${ext}`;
+  }
+  return candidate;
+}
+
 function joinPath(base: string, name: string): string {
   const sep = base.includes("\\") && !base.includes("/") ? "\\" : "/";
   if (!base) return name;
@@ -283,6 +303,7 @@ export default function FileBrowser({
   settings,
   onTogglePreview,
   active = true,
+  onDirtyChange,
 }: Props) {
   const t = useT();
   const isFtp = protocol === "ftp" || protocol === "ftps";
@@ -290,8 +311,9 @@ export default function FileBrowser({
   /** 每栏一个过滤器，只影响显示，不改目录内容 */
   const [filter, setFilter] = useState({ local: "", remote: "" });
   /**
-   * 多选：Ctrl 点 = 加减，Shift 点 = 连选一段，普通点 = 单选并清空。
-   * 只在同一侧生效，切换目录时自动清空（见下方 useEffect）。
+   * 多选（Windows 资源管理器习惯）：普通点 = 只选这一项并把锚点放这里；
+   * Ctrl 点 = 在已选集合里加减；Shift 点 = 从锚点连选到当前项（替换原选择），
+   * Ctrl+Shift 点 = 把这一段并进已有选择。只在同一侧生效，切目录清空。
    */
   const [marks, setMarks] = useState<{ side: Side; paths: string[] }>({
     side: "remote",
@@ -377,6 +399,10 @@ export default function FileBrowser({
   // 系统拖拽/传输回调里要读最新的目录，用 ref 避免反复解绑监听或拿到旧目录
   const remotePathRef = useRef(remotePath);
   remotePathRef.current = remotePath;
+  const localHistoryRef = useRef<{ stack: string[]; index: number }>({ stack: [], index: -1 });
+  const localNavRef = useRef(false);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
   const localPathRef = useRef<string | null>(localPath);
   localPathRef.current = localPath;
   const localReqRef = useRef(0);
@@ -477,6 +503,54 @@ export default function FileBrowser({
     if (settings.rememberPaths) savePath(hostId, "local", localPath);
   }, [localPath, loadLocal, settings.rememberPaths, hostId]);
 
+  // 本机目录前进/后退（最多保留 50 条）
+  useEffect(() => {
+    if (!localPath) return;
+    if (localNavRef.current) {
+      localNavRef.current = false;
+      return;
+    }
+    const h = localHistoryRef.current;
+    if (h.stack[h.index] === localPath) return;
+    h.stack = [...h.stack.slice(0, h.index + 1), localPath].slice(-50);
+    h.index = h.stack.length - 1;
+    setCanGoBack(h.index > 0);
+    setCanGoForward(false);
+  }, [localPath]);
+
+  const goLocalBack = useCallback(() => {
+    const h = localHistoryRef.current;
+    if (h.index <= 0) return;
+    localNavRef.current = true;
+    h.index -= 1;
+    setCanGoBack(h.index > 0);
+    setCanGoForward(h.index < h.stack.length - 1);
+    setLocalPath(h.stack[h.index]);
+  }, []);
+
+  const goLocalForward = useCallback(() => {
+    const h = localHistoryRef.current;
+    if (h.index < 0 || h.index >= h.stack.length - 1) return;
+    localNavRef.current = true;
+    h.index += 1;
+    setCanGoBack(h.index > 0);
+    setCanGoForward(h.index < h.stack.length - 1);
+    setLocalPath(h.stack[h.index]);
+  }, []);
+
+  // 远程协助收到对方发来的文件夹后，切到本机接收目录
+  useEffect(() => {
+    const onLocalCwd = (e: Event) => {
+      const d = (e as CustomEvent).detail as { path?: string };
+      if (!d?.path) return;
+      localNavRef.current = false;
+      setLocalPath(d.path);
+      setMarks({ side: "local", paths: [] });
+    };
+    window.addEventListener("nexere:local-cwd", onLocalCwd);
+    return () => window.removeEventListener("nexere:local-cwd", onLocalCwd);
+  }, []);
+
   useEffect(() => {
     loadRemote(remotePath);
     if (settings.rememberPaths) savePath(hostId, "remote", remotePath);
@@ -487,6 +561,7 @@ export default function FileBrowser({
   // 单文件进度
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     api
       .onProgress((p) => {
         setTasks((list) => {
@@ -508,14 +583,19 @@ export default function FileBrowser({
         });
       })
       .then((un) => {
-        unlisten = un;
+        if (disposed) un();
+        else unlisten = un;
       });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [hostId]);
 
   // 目录进度：按 transferId 精确匹配，不靠猜
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     api
       .onTreeProgress((p) => {
         setTasks((list) =>
@@ -537,9 +617,13 @@ export default function FileBrowser({
         );
       })
       .then((un) => {
-        unlisten = un;
+        if (disposed) un();
+        else unlisten = un;
       });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // ---------------------------------------------------------------- 传输
@@ -572,9 +656,38 @@ export default function FileBrowser({
         setError(t("本机目录尚未加载，请稍后再试"));
         return;
       }
-      const target = from === "local" ? undefined : joinPath(localTarget, entry.name);
+      // 单文件也遵守「同名冲突」策略；策略为覆盖时不做额外列举。
+      let destName = entry.name;
+      if (conflictRef.current !== "overwrite") {
+        if (from === "local") {
+          const list = await (isFtp ? api.ftpList(hostId, remoteTarget) : api.listDir(hostId, remoteTarget))
+            .catch(() => [] as RemoteEntry[]);
+          const names = new Set(list.map((e) => e.name));
+          if (names.has(entry.name)) {
+            if (conflictRef.current === "skip") {
+              setBusyTip(t("已跳过同名文件：{name}", { name: entry.name }));
+              setTimeout(() => setBusyTip(null), 3600);
+              return;
+            }
+            destName = uniqueFileName(entry.name, names);
+          }
+        } else {
+          const list = await api.listLocal(localTarget).catch(() => [] as RemoteEntry[]);
+          const names = new Set(list.map((e) => e.name));
+          if (names.has(entry.name)) {
+            if (conflictRef.current === "skip") {
+              setBusyTip(t("已跳过同名文件：{name}", { name: entry.name }));
+              setTimeout(() => setBusyTip(null), 3600);
+              return;
+            }
+            destName = uniqueFileName(entry.name, names);
+          }
+        }
+      }
+      const remoteDest = joinPath(remoteTarget, destName);
+      const target = from === "local" ? undefined : joinPath(localTarget, destName);
       const id = newTask({
-        name: entry.name,
+        name: destName,
         direction,
         bytes: { done: 0, total: entry.size },
         target,
@@ -582,8 +695,8 @@ export default function FileBrowser({
       setError(null);
       try {
         if (from === "local") {
-          if (isFtp) await api.ftpUpload(hostId, entry.path, joinPath(remoteTarget, entry.name));
-          else await api.upload(hostId, entry.path, joinPath(remoteTarget, entry.name));
+          if (isFtp) await api.ftpUpload(hostId, entry.path, remoteDest);
+          else await api.upload(hostId, entry.path, remoteDest);
           loadRemote(remotePathRef.current);
         } else {
           if (isFtp) await api.ftpDownload(hostId, entry.path, target!);
@@ -599,7 +712,7 @@ export default function FileBrowser({
           "transfer",
           hostId,
           hostId,
-          `${from === "local" ? t("上传") : t("下载")} ${entry.name}`
+          `${from === "local" ? t("上传") : t("下载")} ${destName}`
         );
       } catch (e) {
         patchTask(id, { status: "failed", error: String(e), target });
@@ -1227,8 +1340,32 @@ export default function FileBrowser({
         ev.stopPropagation();
         return;
       }
+      if (ev.shiftKey) {
+        // Shift：像 Windows 资源管理器一样，从锚点连选到当前项；
+        // 普通 Shift 替换当前选择，Ctrl+Shift 才把这一段并入已有选择。
+        const i = anchor ? list.findIndex((x) => x.path === anchor) : -1;
+        const j = list.findIndex((x) => x.path === e.path);
+        if (i >= 0 && j >= 0) {
+          const [a, b] = i <= j ? [i, j] : [j, i];
+          const seg = list.slice(a, b + 1).map((x) => x.path);
+          const additive = ev.ctrlKey || ev.metaKey;
+          setMarks((m) => ({
+            side,
+            paths: additive
+              ? Array.from(new Set([...(m.side === side ? m.paths : []), ...seg]))
+              : seg,
+          }));
+          selectEntry(side, e);
+          return;
+        }
+        // 没有锚点（刚切过目录/已清空）时按单选处理，并把当前项设为锚点
+        setMarks({ side, paths: [e.path] });
+        setAnchor(e.path);
+        selectEntry(side, e);
+        return;
+      }
       if (ev.ctrlKey || ev.metaKey) {
-        // Ctrl：把这一项从已选集合里加上或去掉
+        // Ctrl：把这一项从已选集合里加上或去掉，不干扰其它已选项
         setMarks((m) => {
           const base = m.side === side ? m.paths : [];
           const paths = base.includes(e.path)
@@ -1240,23 +1377,9 @@ export default function FileBrowser({
         selectEntry(side, e);
         return;
       }
-      if (ev.shiftKey && anchor && list.length) {
-        // Shift：以锚点到当前点连选一段（按屏幕上的顺序，不是字典序）
-        const i = list.findIndex((x) => x.path === anchor);
-        const j = list.findIndex((x) => x.path === e.path);
-        if (i >= 0 && j >= 0) {
-          const [a, b] = i <= j ? [i, j] : [j, i];
-          const seg = list.slice(a, b + 1).map((x) => x.path);
-          setMarks((m) => ({
-            side,
-            paths: Array.from(new Set([...(m.side === side ? m.paths : []), ...seg])),
-          }));
-          selectEntry(side, e);
-          return;
-        }
-      }
       selectEntry(side, e);
-      setMarks({ side, paths: [] });
+      // 普通点击也记进 marks，这样紧接着的 Ctrl 点能把这一项一起选上
+      setMarks({ side, paths: [e.path] });
       setAnchor(e.path);
     },
     onDoubleClick: () => openEntry(side, e),
@@ -1265,7 +1388,7 @@ export default function FileBrowser({
       // 右键点在已选中的一批上 → 保留选择，让菜单对整批生效
       const inMarks = marks.side === side && marks.paths.includes(e.path);
       if (!inMarks) {
-        setMarks({ side, paths: [] });
+        setMarks({ side, paths: [e.path] });
         setAnchor(e.path);
       }
       selectEntry(side, e);
@@ -1319,6 +1442,28 @@ export default function FileBrowser({
             <span className="pane-title">
               {isRemote ? (isFtp ? t("远端 · FTP") : t("远端")) : t("本机")}
             </span>
+            {!isRemote && (
+              <>
+                <button
+                  className="icon-btn"
+                  data-testid="local-back"
+                  title={t("后退")}
+                  disabled={!canGoBack}
+                  onClick={goLocalBack}
+                >
+                  <IconArrowLeft />
+                </button>
+                <button
+                  className="icon-btn"
+                  data-testid="local-forward"
+                  title={t("前进")}
+                  disabled={!canGoForward}
+                  onClick={goLocalForward}
+                >
+                  <IconArrowRight />
+                </button>
+              </>
+            )}
             <button
               className="icon-btn"
               title={t("返回上级")}
@@ -1335,6 +1480,19 @@ export default function FileBrowser({
             <button className="icon-btn" title={t("新建文件夹")} onClick={() => doMkdir(side)}>
               <IconFolderPlus />
             </button>
+            {!isRemote && (
+              <button
+                className="icon-btn"
+                data-testid="local-open-explorer"
+                title={t("在资源管理器中打开当前目录")}
+                onClick={() => {
+                  if (!path) return;
+                  api.localReveal(path).catch((e) => setError(String(e)));
+                }}
+              >
+                <IconFolder size={14} />
+              </button>
+            )}
             {isRemote && !isFtp && (
               <>
                 <BookmarkBar
@@ -1476,7 +1634,19 @@ export default function FileBrowser({
           </div>
         )}
 
-        <div className="pane-body">
+        <div
+          className="pane-body"
+          onClick={(ev) => {
+            const el = ev.target as Element | null;
+            if (el?.closest("tr, .row, .grid-cell, .empty-row, input, button, select, textarea")) {
+              return;
+            }
+            // 点空白处：取消这一侧的选择（与资源管理器一致）
+            setMarks({ side, paths: [] });
+            setAnchor(null);
+            setSelected((s) => (s?.side === side ? null : s));
+          }}
+        >
           {visible.length === 0 && (
             <div className="empty-row">
               {q && total > 0 ? t("没有匹配「{q}」的条目", { q: filter[side].trim() }) : t("空目录")}
@@ -1500,7 +1670,7 @@ export default function FileBrowser({
                     <tr
                       key={e.path}
                       className={`${isSel ? "selected" : ""} ${isMarked ? "marked" : ""}`}
-                      {...itemHandlers(side, e, all)}
+                      {...itemHandlers(side, e, visible)}
                     >
                       <td>{nameCell(side, e)}</td>
                       <td className="right mono">{e.is_dir ? "—" : humanSize(e.size)}</td>
@@ -1526,7 +1696,7 @@ export default function FileBrowser({
                       isMarked ? "marked" : ""
                     } ${e.is_dir ? "is-dir" : ""}`}
                     title={`${e.name}\n${e.is_dir ? t("目录") : humanSize(e.size)}`}
-                    {...itemHandlers(side, e, all)}
+                    {...itemHandlers(side, e, visible)}
                   >
                     <FileIcon entry={e} big />
                     <span className="grid-name">{e.name}</span>
@@ -1561,7 +1731,7 @@ export default function FileBrowser({
                   <div
                     key={e.path}
                     className={`row ${isSel ? "selected" : ""} ${isMarked ? "marked" : ""}`}
-                    {...itemHandlers(side, e, all)}
+                    {...itemHandlers(side, e, visible)}
                   >
                     {nameCell(side, e)}
                     <span className="spacer" />
@@ -1584,7 +1754,7 @@ export default function FileBrowser({
         </span>
         <div className="spacer" />
         <button
-          className={`btn icon-text ${settings.showPreview ? "on" : ""}`}
+          className={`btn icon-text preview-toggle ${settings.showPreview ? "on" : ""}`}
           title={settings.showPreview ? t("收起预览面板") : t("显示预览面板")}
           onClick={onTogglePreview}
         >
@@ -1676,6 +1846,7 @@ export default function FileBrowser({
             onSaved={() => refresh(selected?.side ?? "remote")}
             onDirtyChange={(d) => {
               previewDirtyRef.current = d;
+              onDirtyChange?.(d);
             }}
           />
         )}
@@ -1729,7 +1900,8 @@ export default function FileBrowser({
               </button>
             )}
           </div>
-          {tasks.slice(0, 3).map((task) => (
+          <div className="transfer-list">
+          {tasks.map((task) => (
             <div className={`transfer-item ${task.status}`} key={task.id}>
               <span className="tidir">
                 {task.status === "done" ? (
@@ -1783,6 +1955,7 @@ export default function FileBrowser({
               )}
             </div>
           ))}
+          </div>
         </div>
       )}
 

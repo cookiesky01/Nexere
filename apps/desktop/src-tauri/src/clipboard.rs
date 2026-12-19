@@ -19,9 +19,7 @@ fn read_error_text(e: arboard::Error) -> String {
 /// 把写入剪贴板时的 arboard 错误转成给用户看的文案。
 fn write_error_text(e: arboard::Error) -> String {
     match e {
-        arboard::Error::ClipboardOccupied => {
-            "剪贴板正被其它程序占用，请稍后重试".to_string()
-        }
+        arboard::Error::ClipboardOccupied => "剪贴板正被其它程序占用，请稍后重试".to_string(),
         other => format!("写入剪贴板失败：{other}"),
     }
 }
@@ -30,6 +28,7 @@ fn write_error_text(e: arboard::Error) -> String {
 #[tauri::command]
 pub async fn clipboard_read() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
+        let _guard = nexere_remote::clipboard_lock();
         let mut clipboard =
             arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败：{e}"))?;
         clipboard.get_text().map_err(read_error_text)
@@ -42,6 +41,7 @@ pub async fn clipboard_read() -> Result<String, String> {
 #[tauri::command]
 pub async fn clipboard_write(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = nexere_remote::clipboard_lock();
         let mut clipboard =
             arboard::Clipboard::new().map_err(|e| format!("打开系统剪贴板失败：{e}"))?;
         clipboard.set_text(text).map_err(write_error_text)

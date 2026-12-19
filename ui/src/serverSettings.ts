@@ -18,6 +18,8 @@ const DEFAULT: ServerSettings = {
   clipboardClearSecs: 0,
   rdpClipboard: true,
   rdpAudio: true,
+  x11Forward: false,
+  x11Display: "127.0.0.1:0",
 };
 
 let current: ServerSettings = DEFAULT;

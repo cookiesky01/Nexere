@@ -9,8 +9,56 @@ use crate::{Error, Result};
 use russh::client;
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
 use russh::ChannelMsg;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// 是否启用 X11 转发，以及本机 X 服务器地址（如 `127.0.0.1:0` / `:0`）。
+/// 设为 `None` 表示关闭；由桌面端的服务端偏好同步过来。
+static X11_DISPLAY: Mutex<Option<String>> = Mutex::new(None);
+static X11_COOKIE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 设置本机 X11 显示地址；空字符串/None 关闭 X11 转发。
+pub fn set_x11_display(display: Option<String>) {
+    let value = display
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut slot) = X11_DISPLAY.lock() {
+        *slot = value;
+    }
+}
+
+/// 当前 X11 显示地址。
+pub fn x11_display() -> Option<String> {
+    X11_DISPLAY.lock().ok().and_then(|g| g.clone())
+}
+
+/// 解析 `[host]:display[.screen]`；返回本机要连的 `(host, 6000+display)`。
+pub(crate) fn parse_x11_display(display: &str) -> Option<(String, u16)> {
+    let (host, rest) = display.trim().rsplit_once(':')?;
+    let number = rest.split('.').next()?.parse::<u32>().ok()?;
+    let port = 6000u32.checked_add(number)?;
+    let port = u16::try_from(port).ok()?;
+    let host = if host.is_empty() || host == "unix" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    Some((host.to_string(), port))
+}
+
+fn x11_cookie() -> String {
+    use sha2::{Digest, Sha256};
+    let seq = X11_COOKIE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut h = Sha256::new();
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.update(d.as_nanos().to_le_bytes());
+    }
+    h.update(std::process::id().to_le_bytes());
+    h.update(seq.to_le_bytes());
+    let out = h.finalize();
+    hex::encode(&out[..16])
+}
 
 /// 连接参数。
 #[derive(Debug, Clone)]
@@ -138,6 +186,20 @@ impl client::Handler for SshHandler {
             let _ = (channel, sock);
         }
 
+        Ok(())
+    }
+
+    /// 远端把 X11 连接转发回来时，接到本机 X 服务器（VcXsrv/Xming 或 Linux 的 Unix socket）。
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut russh::client::Session,
+    ) -> std::result::Result<(), russh::Error> {
+        if let Some(display) = x11_display() {
+            tokio::spawn(pump_x11(channel, display));
+        }
         Ok(())
     }
 }
@@ -359,6 +421,13 @@ impl SshClient {
         if self.agent.is_some() {
             let _ = channel.agent_forward(false).await;
         }
+        // X11 转发：必须也在 shell 通道上请求，且顺序在 shell 之前。
+        if x11_display().is_some() {
+            let cookie = x11_cookie();
+            let _ = channel
+                .request_x11(false, false, "MIT-MAGIC-COOKIE-1", cookie, 0)
+                .await;
+        }
 
         channel.request_shell(true).await?;
         let (read, write) = channel.split();
@@ -495,5 +564,101 @@ impl SshSession {
                 write: Arc::new(self.write),
             },
         )
+    }
+}
+
+/// 把一条 SSH X11 通道接到本机 X 服务器，双向搬运字节。
+async fn pump_x11(channel: russh::Channel<russh::client::Msg>, disp: String) {
+    let Some((host, port)) = parse_x11_display(&disp) else {
+        tracing::debug!("x11: 无效的显示地址 {}", disp);
+        return;
+    };
+    #[cfg(unix)]
+    if host == "127.0.0.1" {
+        let number = disp.rsplit(':').next().and_then(|r| r.split('.').next());
+        if let Some(number) = number {
+            let path = format!("/tmp/.X11-unix/X{number}");
+            if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
+                pump_x11_stream(channel, stream).await;
+                return;
+            }
+        }
+    }
+    match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            pump_x11_stream(channel, stream).await;
+        }
+        Err(e) => tracing::debug!("x11: 连接本机 X 服务器 {host}:{port} 失败: {e}"),
+    }
+}
+
+/// 任意本机字节流与 SSH X11 通道对拷（TCP/Unix 都复用）。
+async fn pump_x11_stream<S>(channel: russh::Channel<russh::client::Msg>, stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut ch_read, ch_write) = channel.split();
+    let (mut local_read, mut local_write) = tokio::io::split(stream);
+
+    let to_local = async move {
+        while let Some(msg) = ch_read.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if local_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        let _ = local_write.shutdown().await;
+    };
+    let to_remote = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match local_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ch_write.data(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ch_write.eof().await;
+    };
+    tokio::join!(to_local, to_remote);
+}
+
+#[cfg(test)]
+mod x11_tests {
+    use super::*;
+
+    #[test]
+    fn parses_x11_display() {
+        assert_eq!(parse_x11_display(":0"), Some(("127.0.0.1".into(), 6000)));
+        assert_eq!(
+            parse_x11_display("localhost:1.0"),
+            Some(("localhost".into(), 6001))
+        );
+        assert_eq!(
+            parse_x11_display("192.168.1.5:2"),
+            Some(("192.168.1.5".into(), 6002))
+        );
+        assert_eq!(parse_x11_display(":0.1"), Some(("127.0.0.1".into(), 6000)));
+        assert!(parse_x11_display("bad").is_none());
+        assert!(parse_x11_display(":70000").is_none());
+    }
+
+    #[test]
+    fn x11_cookie_is_stable_length_hex() {
+        let a = x11_cookie();
+        let b = x11_cookie();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

@@ -15,7 +15,9 @@ export type ProtocolKind =
   | "ftps"
   | "telnet"
   /** 本机串口：交换机 console、单片机、工控设备 */
-  | "serial";
+  | "serial"
+  /** 本机 PowerShell 终端（ConPTY），不经过 SSH */
+  | "local";
 
 /** 串口格式参数（设备名与波特率分别复用 Host.hostname / Host.port） */
 export interface SerialParams {
@@ -184,7 +186,7 @@ export interface VncFrame {
 export type Accent = "nexere" | "teal" | "violet" | "amber" | "blue";
 
 export interface Settings {
-  theme: "dark" | "light";
+  theme: "dark" | "light" | "high-contrast";
   /** 强调色：主色、选中态、按钮会一起换 */
   accent: Accent;
   rememberPaths: boolean;
@@ -374,6 +376,10 @@ export interface ServerSettings {
   rdpClipboard: boolean;
   /** 是否播放远端音频 */
   rdpAudio: boolean;
+  /** SSH 终端是否请求 X11 转发 */
+  x11Forward: boolean;
+  /** 本机 X 服务器显示地址，如 127.0.0.1:0 */
+  x11Display: string;
 }
 
 /** 巡检里单台主机的一轮结果 */
@@ -440,11 +446,25 @@ export interface UpdateInfo {
   url: string;
   notes: string;
   hasUpdate: boolean;
+  assetName: string;
+  assetUrl: string;
+  assetSize: number;
+  sha256: string;
+  canAutoUpdate: boolean;
+  installed: boolean;
+}
+
+/** 自动更新下载/安装进度（update://progress 事件） */
+export interface UpdateProgress {
+  phase: "checking" | "downloading" | "verifying" | "installing";
+  version: string;
+  downloaded: number;
+  total: number;
 }
 
 /** ZMODEM 传输过程中后端推给前端的进度事件 */
 export interface ZmodemEvent {
-  kind: "begin" | "start" | "done" | "error";
+  kind: "begin" | "start" | "done" | "error" | "upload" | "sending" | "sent";
   name: string;
   path: string;
   bytes: number;
@@ -467,4 +487,73 @@ export interface LiveMetrics {
   procs: number;
   diskUsed: number;
   diskTotal: number;
+}
+
+// ---------------------------------------------------------------- 远程协助
+
+/** 本机共享屏幕后返回的分享信息 */
+export interface RemoteShareInfo {
+  host: string;
+  port: number;
+  authCode: string;
+  codeString: string;
+  allowInput: boolean;
+  allowClipboard: boolean;
+  maxFps: number;
+  /** 是否经由自建中继共享 */
+  relay: boolean;
+  relayHost: string | null;
+  relayPort: number | null;
+}
+
+/** 远程协助中的文件传输进度（direction 相对本机：send=本机发给对方） */
+export interface RemoteFileEvent {
+  kind: "file";
+  id: number;
+  name: string;
+  direction: "send" | "receive";
+  transferred: number;
+  total: number;
+  path: string | null;
+  done: boolean;
+  error: string | null;
+}
+
+/** 被控端事件（对方连接/断开、连接码轮换、错误、文件进度） */
+export type RemoteShareEvent =
+  | { kind: "connected"; peer: string }
+  | { kind: "disconnected"; reason: string }
+  | { kind: "code_changed"; info: RemoteShareInfo }
+  | { kind: "approval_request"; peer: string }
+  | { kind: "error"; message: string }
+  | RemoteFileEvent;
+
+/** 控制端事件（屏幕帧/断开/错误/文件进度） */
+export type RemoteClientEvent =
+  | { kind: "frame"; width: number; height: number; png: string }
+  | { kind: "disconnected"; reason: string }
+  | { kind: "error"; message: string }
+  | RemoteFileEvent;
+
+/** 远程协助里发送给被控端的输入事件 */
+export type RemoteInput =
+  | { type: "mouse_move"; x: number; y: number }
+  | { type: "mouse_button"; button: "left" | "right" | "middle"; down: boolean }
+  | { type: "wheel"; delta: number }
+  | { type: "key"; vk: number; down: boolean; extended: boolean }
+  | { type: "text"; text: string };
+
+/** RDP 多显示器布局中的一个显示器（像素坐标）。 */
+export interface RdpMonitor {
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  primary: boolean;
+}
+
+/** 已信任的 RDP 服务器证书（TOFU）。 */
+export interface RdpKnownHost {
+  key: string;
+  fingerprint: string;
 }

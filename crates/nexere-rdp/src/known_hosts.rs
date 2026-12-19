@@ -158,6 +158,14 @@ impl RdpKnownHosts {
     }
 
     /// 当前文件路径。
+    /// 全部已信任条目，按 key 排序，供桌面端设置页管理。
+    pub fn entries(&self) -> Vec<(String, String)> {
+        self.hosts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -276,5 +284,23 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1, "应保留一份 .corrupt-<ts> 备份");
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn entries_lists_sorted_pairs() {
+        let dir = std::env::temp_dir().join(format!("nexere-kh-entries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rdp_known_hosts.json");
+        let mut store = RdpKnownHosts::load(&path).unwrap();
+        store.set("b.example.com", 3389, &"ab".repeat(32)).unwrap();
+        store.set("a.example.com", 3389, &"cd".repeat(32)).unwrap();
+        let entries = store.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "a.example.com:3389");
+        assert_eq!(entries[1].0, "b.example.com:3389");
+        store.remove("a.example.com", 3389).unwrap();
+        assert_eq!(store.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

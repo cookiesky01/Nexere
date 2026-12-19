@@ -41,6 +41,10 @@ pub struct UiSettings {
     pub rdp_clipboard: bool,
     /// RDP 会话是否播放远端音频（rdpsnd 通道）
     pub rdp_audio: bool,
+    /// SSH 终端是否请求 X11 转发（需要本机运行 X 服务器）
+    pub x11_forward: bool,
+    /// 本机 X 服务器显示地址，如 `127.0.0.1:0`（TCP 6000）或 `:0`
+    pub x11_display: String,
 }
 
 impl Default for UiSettings {
@@ -51,6 +55,8 @@ impl Default for UiSettings {
             clipboard_clear_secs: 0,
             rdp_clipboard: true,
             rdp_audio: true,
+            x11_forward: false,
+            x11_display: "127.0.0.1:0".into(),
         }
     }
 }
@@ -76,18 +82,27 @@ fn save_ui_settings(s: &UiSettings) -> Result<(), String> {
     std::fs::write(&p, text).map_err(|e| format!("写入 {} 失败：{e}", p.display()))
 }
 
+fn apply_server_settings(s: &UiSettings) {
+    nexere_core::transfer::set_rate_limit(s.rate_limit_kbps * 1024);
+    nexere_core::ssh::set_x11_display(if s.x11_forward {
+        Some(s.x11_display.clone())
+    } else {
+        None
+    });
+}
+
 #[tauri::command]
 pub fn settings_get() -> UiSettings {
     let s = load_ui_settings();
     // 进程刚起来时限速还没落到静态变量上，这里顺手同步一次
-    nexere_core::transfer::set_rate_limit(s.rate_limit_kbps * 1024);
+    apply_server_settings(&s);
     s
 }
 
 #[tauri::command]
 pub fn settings_set(settings: UiSettings) -> Result<(), String> {
     save_ui_settings(&settings)?;
-    nexere_core::transfer::set_rate_limit(settings.rate_limit_kbps * 1024);
+    apply_server_settings(&settings);
     Ok(())
 }
 
@@ -154,6 +169,19 @@ pub struct InspectState {
     runs: std::sync::Mutex<Vec<InspectRun>>,
 }
 
+impl InspectState {
+    /// 取消全部巡检任务（锁库/导入凭据库时调用）。
+    ///
+    /// 只置标志不摘表：任务自己在退出时摘除，和 `inspect_stop` 语义一致。
+    /// 否则锁库后后台仍按 every_secs 持续重试失败轮次，甚至继续发事件。
+    pub fn cancel_all(&self) {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for flag in jobs.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// 起一个巡检任务：每隔 `every_secs` 秒把所有主机跑一遍同一命令。
 ///
 /// 结果通过 `inspect://run` 事件推送，同时留在历史里，
@@ -198,7 +226,10 @@ pub async fn inspect_start(
                 // 主机名单独取：连接失败时前端也要知道是哪台机器
                 let name = {
                     let st = app.state::<AppState>();
-                    host_of(&st, hid).await.map(|h| h.name).unwrap_or_else(|_| hid.clone())
+                    host_of(&st, hid)
+                        .await
+                        .map(|h| h.name)
+                        .unwrap_or_else(|_| hid.clone())
                 };
                 let res = async {
                     let st = app.state::<AppState>();
@@ -361,7 +392,10 @@ pub async fn log_aggregate(
         set.spawn(async move {
             let name = {
                 let st = app2.state::<AppState>();
-                host_of(&st, &hid).await.map(|h| h.name).unwrap_or_else(|_| hid.clone())
+                host_of(&st, &hid)
+                    .await
+                    .map(|h| h.name)
+                    .unwrap_or_else(|_| hid.clone())
             };
             let res = async {
                 let st = app2.state::<AppState>();
@@ -462,14 +496,21 @@ struct CustomAppFile {
 
 /// 把用户 JSON 变成和内置应用同构的结构。
 ///
-/// 这里用 `Box::leak` 是有意的：`MarketApp` 全字段是 `&'static str`，
-/// 改成 `String` 要动 140 多处字面量。而这份清单在进程生命周期内只读一次，
-/// 每个应用几百字节，泄漏量上限就是你自己写了多少条自定义应用。
+/// `MarketApp` 全字段是 `&'static str`，改成 `String` 要动 140 多处字面量。
+/// 旧实现每次调用都重新读目录并 `Box::leak` 全部字符串，注释却说"只读一次"，
+/// 托盘常驻时每次打开应用市场都会再漏一份。这里用 `OnceLock` 真正只解析
+/// 一次：`Box::leak` 的总量上限就是自定义应用数量，而不是调用次数。
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+static CUSTOM_APPS: std::sync::OnceLock<Vec<crate::market::MarketApp>> = std::sync::OnceLock::new();
+
 pub fn custom_apps() -> Vec<crate::market::MarketApp> {
+    CUSTOM_APPS.get_or_init(load_custom_apps).clone()
+}
+
+fn load_custom_apps() -> Vec<crate::market::MarketApp> {
     let dir = custom_market_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -543,15 +584,29 @@ mod tests {
     }
 
     #[test]
+    fn cancel_all_flips_every_inspection_flag() {
+        let st = InspectState::default();
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = st.jobs.lock().unwrap();
+            jobs.insert("a".into(), a.clone());
+            jobs.insert("b".into(), b.clone());
+        }
+        st.cancel_all();
+        assert!(a.load(Ordering::Relaxed));
+        assert!(b.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn custom_app_stop_is_optional() {
         // 老的自定义应用 JSON 没有 stop 字段，必须仍能解析（缺省 = 不可停止）
         let def: CustomAppFile =
             serde_json::from_str(r#"{"id":"x","name":"X","install":"echo hi"}"#).unwrap();
         assert!(def.stop.is_none());
-        let def: CustomAppFile = serde_json::from_str(
-            r#"{"id":"x","name":"X","install":"echo hi","stop":"pkill x"}"#,
-        )
-        .unwrap();
+        let def: CustomAppFile =
+            serde_json::from_str(r#"{"id":"x","name":"X","install":"echo hi","stop":"pkill x"}"#)
+                .unwrap();
         assert_eq!(def.stop.as_deref(), Some("pkill x"));
     }
 }

@@ -7,18 +7,19 @@
 //! `tauri::ipc::Response`（原始 ArrayBuffer）返回。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, State};
 
-use nexere_rdp::{
-    mouse_button, mouse_move, mouse_wheel, key_operation, RdpCommand, RdpEvent, RdpHandle, RdpOptions,
-};
 use nexere_rdp::input::Operation;
 use nexere_rdp::known_hosts::RdpKnownHosts;
+use nexere_rdp::{
+    key_operation, mouse_button, mouse_move, mouse_wheel, RdpCommand, RdpEvent, RdpHandle,
+    RdpMonitor, RdpOptions,
+};
 
 /// 指纹库文件的读改写串行化。多个 RDP 会话同时首次连接不同主机时，
 /// 若各自"读出旧表→改一行→写回"会互相覆盖，所以所有访问都先拿这把锁。
@@ -36,7 +37,9 @@ fn load_known_hosts() -> Result<RdpKnownHosts, String> {
 fn remember_fingerprint(hostname: &str, port: u16, fingerprint: &str) -> Result<String, String> {
     let _guard = STORE_LOCK.lock().map_err(|e| e.to_string())?;
     let mut store = load_known_hosts()?;
-    store.set(hostname, port, fingerprint).map_err(|e| format!("{e:#}"))
+    store
+        .set(hostname, port, fingerprint)
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// 记录（或用户确认后更新）某台主机的 RDP 证书指纹。
@@ -50,7 +53,11 @@ pub async fn rdp_trust_fingerprint(
     fingerprint: String,
 ) -> Result<String, String> {
     let host = crate::host_of(&state, &host_id).await?;
-    let port = if host.port == 0 || host.port == 22 { 3389 } else { host.port };
+    let port = if host.port == 0 || host.port == 22 {
+        3389
+    } else {
+        host.port
+    };
     remember_fingerprint(&host.hostname, port, &fingerprint)
 }
 
@@ -64,13 +71,14 @@ pub struct PendingFrame {
 }
 
 pub struct Session {
+    host_id: String,
     handle: RdpHandle,
     pending: Arc<Mutex<Option<PendingFrame>>>,
 }
 
 #[derive(Default)]
 pub struct RdpState {
-    pub(crate) sessions: Mutex<HashMap<u32, Session>>,
+    pub(crate) sessions: Arc<Mutex<HashMap<u32, Session>>>,
     pub(crate) next_id: AtomicU32,
 }
 
@@ -111,7 +119,11 @@ pub async fn rdp_open(
         }
     };
 
-    let port = if host.port == 0 || host.port == 22 { 3389 } else { host.port };
+    let port = if host.port == 0 || host.port == 22 {
+        3389
+    } else {
+        host.port
+    };
 
     let id = rdp_state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let pending: Arc<Mutex<Option<PendingFrame>>> = Arc::new(Mutex::new(None));
@@ -135,12 +147,17 @@ pub async fn rdp_open(
     // TOFU：有记录就把指纹交给会话线程，在发送凭据前比对；没有记录则首次信任。
     opts.known_fingerprint = {
         let _guard = STORE_LOCK.lock().map_err(|e| e.to_string())?;
-        load_known_hosts()?.get(&host.hostname, port).map(str::to_owned)
+        load_known_hosts()?
+            .get(&host.hostname, port)
+            .map(str::to_owned)
     };
     let hostname = host.hostname.clone();
 
     let p = pending.clone();
     let app2 = app.clone();
+    let sessions = rdp_state.sessions.clone();
+    let closed_early = Arc::new(AtomicBool::new(false));
+    let closed_early2 = closed_early.clone();
     let handle = RdpHandle::spawn(opts, move |ev| match ev {
         RdpEvent::Ready { width, height } => {
             let _ = app2.emit(
@@ -148,9 +165,21 @@ pub async fn rdp_open(
                 serde_json::json!({ "id": id, "width": width, "height": height }),
             );
         }
-        RdpEvent::Frame { x, y, width, height, rgba } => {
+        RdpEvent::Frame {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        } => {
             if let Ok(mut slot) = p.lock() {
-                *slot = Some(PendingFrame { x, y, w: width, h: height, data: rgba });
+                *slot = Some(PendingFrame {
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                    data: rgba,
+                });
             }
             let _ = app2.emit("rdp://dirty", serde_json::json!({ "id": id }));
         }
@@ -163,7 +192,10 @@ pub async fn rdp_open(
                     serde_json::json!({ "id": id, "text": format!("已连接，但指纹未能保存：{e}") }),
                 );
             }
-            let _ = app2.emit("rdp://fingerprint", serde_json::json!({ "id": id, "fingerprint": fp }));
+            let _ = app2.emit(
+                "rdp://fingerprint",
+                serde_json::json!({ "id": id, "fingerprint": fp }),
+            );
         }
         RdpEvent::CertMismatch { expected, actual } => {
             let _ = app2.emit(
@@ -172,22 +204,70 @@ pub async fn rdp_open(
             );
         }
         RdpEvent::Notice(text) => {
-            let _ = app2.emit("rdp://notice", serde_json::json!({ "id": id, "text": text }));
+            let _ = app2.emit(
+                "rdp://notice",
+                serde_json::json!({ "id": id, "text": text }),
+            );
         }
         RdpEvent::Clipboard(chars) => {
             // 只告诉前端"同步了多大一块"，不回传内容本体。
-            let _ = app2.emit("rdp://clipboard", serde_json::json!({ "id": id, "chars": chars }));
+            // 负数（-1）是文件列表哨兵：文件路径不进入事件通道，前端只提示可粘贴。
+            let chars = if chars == usize::MAX {
+                -1i64
+            } else {
+                chars as i64
+            };
+            let _ = app2.emit(
+                "rdp://clipboard",
+                serde_json::json!({ "id": id, "chars": chars }),
+            );
         }
         RdpEvent::Closed(reason) => {
-            let _ = app2.emit("rdp://closed", serde_json::json!({ "id": id, "reason": reason }));
+            // 异常断开/远端关机也要回收会话和整帧缓存，不能等用户关标签。
+            // 注意不能在会话线程里直接 drop RdpHandle（Drop 会 join 当前线程），
+            // 交给独立线程等待会话线程退出。
+            let removed = match sessions.lock() {
+                Ok(mut g) => {
+                    let s = g.remove(&id);
+                    if s.is_none() {
+                        // 会话线程在 rdp_open 插入前就结束了，让主线程别再插入死会话
+                        closed_early2.store(true, Ordering::Release);
+                    }
+                    s
+                }
+                Err(_) => None,
+            };
+            if let Ok(mut slot) = p.lock() {
+                *slot = None;
+            }
+            if let Some(sess) = removed {
+                std::thread::spawn(move || drop(sess));
+            }
+            let _ = app2.emit(
+                "rdp://closed",
+                serde_json::json!({ "id": id, "reason": reason }),
+            );
         }
     });
 
-    rdp_state
-        .sessions
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, Session { handle, pending });
+    {
+        let mut guard = rdp_state.sessions.lock().map_err(|e| e.to_string())?;
+        if closed_early.load(Ordering::Acquire) {
+            // 已经 Closed 且事件已发出：不插入死会话，避免会话与帧缓存滞留。
+            if let Ok(mut slot) = pending.lock() {
+                *slot = None;
+            }
+        } else {
+            guard.insert(
+                id,
+                Session {
+                    host_id,
+                    handle,
+                    pending,
+                },
+            );
+        }
+    }
 
     Ok(id)
 }
@@ -259,10 +339,30 @@ pub fn rdp_input(rdp_state: State<'_, RdpState>, id: u32, ops: Vec<InputOp>) -> 
 
 /// 请求远端切换桌面分辨率（Display Control 通道）。
 #[tauri::command]
-pub fn rdp_resize(rdp_state: State<'_, RdpState>, id: u32, width: u32, height: u32) -> Result<(), String> {
+pub fn rdp_resize(
+    rdp_state: State<'_, RdpState>,
+    id: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
     let guard = rdp_state.sessions.lock().map_err(|e| e.to_string())?;
     let session = guard.get(&id).ok_or_else(|| "会话不存在".to_string())?;
     session.handle.resize(width, height);
+    Ok(())
+}
+
+/// 请求远端切换多显示器布局（Display Control 动态通道）。
+#[tauri::command]
+pub fn rdp_layout(
+    rdp_state: State<'_, RdpState>,
+    id: u32,
+    monitors: Vec<RdpMonitor>,
+) -> Result<(), String> {
+    let guard = rdp_state.sessions.lock().map_err(|e| e.to_string())?;
+    let session = guard.get(&id).ok_or_else(|| "会话不存在".to_string())?;
+    if !session.handle.layout(monitors) {
+        return Err("会话已结束，无法切换显示器布局".to_string());
+    }
     Ok(())
 }
 
@@ -280,11 +380,56 @@ pub fn rdp_close(rdp_state: State<'_, RdpState>, id: u32) -> Result<(), String> 
 ///
 /// 每个会话的 `close` 都要等一次读超时，所以逐条丢给独立线程，别在这里排队。
 pub fn close_all(state: &RdpState) {
+    close_matching(state, |_| true);
+}
+
+/// 断掉某台主机的 RDP 会话（修改/删除主机时用）。
+pub fn close_host(state: &RdpState, host_id: &str) {
+    close_matching(state, |s| s.host_id == host_id);
+}
+
+fn close_matching<F: Fn(&Session) -> bool>(state: &RdpState, keep_out: F) {
     let drained: Vec<Session> = match state.sessions.lock() {
-        Ok(mut map) => map.drain().map(|(_, s)| s).collect(),
+        Ok(mut map) => {
+            let ids: Vec<u32> = map
+                .iter()
+                .filter(|(_, s)| keep_out(s))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        }
         Err(_) => return,
     };
     for mut s in drained {
         std::thread::spawn(move || s.handle.close());
     }
+}
+
+
+/// 桌面端设置页展示的一条已信任 RDP 证书指纹。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpKnownHost {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+/// 列出 `~/.nexere/rdp_known_hosts.json` 中已信任的 RDP 服务器证书。
+#[tauri::command]
+pub async fn rdp_known_hosts() -> Result<Vec<RdpKnownHost>, String> {
+    let _guard = STORE_LOCK.lock().map_err(|e| e.to_string())?;
+    let store = load_known_hosts()?;
+    Ok(store
+        .entries()
+        .into_iter()
+        .map(|(key, fingerprint)| RdpKnownHost { key, fingerprint })
+        .collect())
+}
+
+/// 删除一条已信任的 RDP 证书；下次连接会重新按首次信任（TOFU）处理。
+#[tauri::command]
+pub async fn rdp_forget_host(host: String, port: u16) -> Result<bool, String> {
+    let _guard = STORE_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut store = load_known_hosts()?;
+    store.remove(host.trim(), port).map_err(|e| format!("{e:#}"))
 }

@@ -19,9 +19,15 @@ rustls-native-certs = "0.8"
 # 必须是 0.7：它依赖 ironrdp-svc 0.8，与 ironrdp 0.17 同代；
 # 0.9 起改用 svc 0.10，SvcProcessor trait 与主栈不兼容，接不进静态通道集合。
 ironrdp-cliprdr = "0.7"
-# 系统剪贴板（纯 Rust，Linux 走 X11 协议，不链接系统库）
-arboard = { version = "3", default-features = false }
 # 与 cliprdr 0.7 同代，用来给自定义 backend 挂 AsAny
 ironrdp-core = "0.2"
 # 远程音频播放（RDP rdpsnd 通道）。Windows 走 WASAPI、Linux 走 ALSA、macOS 走 CoreAudio
 cpal = "0.15"
+
+[target.'cfg(not(windows))'.dependencies]
+# 非 Windows 系统剪贴板文本（Linux 走 X11 协议，不链接系统库）
+arboard = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Windows 系统剪贴板（文本 + CF_DIB/CF_DIBV5 图片）；复用 arboard 已锁定的版本
+clipboard-win = "5"

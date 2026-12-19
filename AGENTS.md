@@ -5,7 +5,7 @@
 ## 项目速览
 
 - 产品：**Nexere 运维台**，Windows 10/11 x64 桌面端（Tauri 2 + Rust + React/TypeScript）。
-- 版本：当前 `0.9.4`；许可证 `AGPL-3.0-or-later`。
+- 版本：当前 `0.10.0`；许可证 `AGPL-3.0-or-later`。
 - 公开仓库：`https://github.com/cookiesky01/Nexere`；文档站点：`https://nexere.readthedocs.io/`。
 - 主要目录：
   - `crates/`：`nexere-ssh-core`（含 VNC 等核心）、`nexere-rdp`、`nexere-ssh-cli`、`nexere-vault`、`nexere-web`。
@@ -49,7 +49,7 @@
 5. `ui/package-lock.json` 顶层 `version`
 6. `ui/package-lock.json` `packages[""].version`
 7. `installer/nexere.nsi` `PRODUCT_VERSION`
-8. `installer/nexere.nsi` `VIProductVersion`（四段，如 `0.9.4.0`）
+8. `installer/nexere.nsi` `VIProductVersion`（四段，如 `0.10.0.0`）
 
 文档同步（`Assert-DocsSync`）：README（含 `Nexere_<版本>_x64-setup.exe`、`Nexere_<版本>_x64-portable.zip`）、CHANGELOG `## <版本>`、FEATURES/ROADMAP 对应当前版本、`使用说明.txt` 含 `Nexere <版本>`。
 
@@ -62,8 +62,8 @@
 ```powershell
 # 版本 / 文档校验（先 dot-source common.ps1）
 . .\installer\common.ps1
-Assert-VersionConsistency -Version 0.9.4 -RepoRoot (Get-Location)
-Assert-DocsSync -Version 0.9.4 -RepoRoot (Get-Location)
+Assert-VersionConsistency -Version 0.10.0 -RepoRoot (Get-Location)
+Assert-DocsSync -Version 0.10.0 -RepoRoot (Get-Location)
 
 # UI
 cd ui; npm run build; cd ..

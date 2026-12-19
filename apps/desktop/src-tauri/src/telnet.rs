@@ -25,6 +25,8 @@ struct Conn {
     w: Arc<Mutex<OwnedWriteHalf>>,
     /// (cols, rows)：服务器问尺寸时现取，用户 resize 时更新
     size: Arc<Mutex<(u16, u16)>>,
+    /// 读循环任务：对端不发 FIN 时只 shutdown 写端，读任务会永远挂在 read 上。
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -67,6 +69,7 @@ pub async fn telnet_connect(
             Conn {
                 w: wr.clone(),
                 size: size.clone(),
+                task: None,
             },
         );
     }
@@ -90,15 +93,21 @@ pub async fn telnet_connect(
     let sid2 = sid.clone();
     let wr2 = wr.clone();
     let size2 = size.clone();
-    tauri::async_runtime::spawn(async move {
+    let task = tauri::async_runtime::spawn(async move {
         let mut codec = TelnetCodec::new();
         let mut buf = vec![0u8; 8192];
+        let mut exit_reason = "远端已关闭连接".to_string();
 
         loop {
             let n = match rd.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    break;
+                }
                 Ok(n) => n,
-                Err(_) => break,
+                Err(e) => {
+                    exit_reason = format!("连接读取失败：{e}");
+                    break;
+                }
             };
 
             let mut text = String::new();
@@ -152,8 +161,19 @@ pub async fn telnet_connect(
         if let Some(ts) = app2.try_state::<TelnetState>() {
             ts.conns.lock().await.remove(&sid2);
         }
-        let _ = app2.emit(&format!("ssh://exit/{sid2}"), ());
+        if exit_reason.is_empty() {
+            exit_reason = "连接已断开".into();
+        }
+        let _ = app2.emit(&format!("ssh://exit/{sid2}"), &exit_reason);
     });
+
+    // 读循环可能已经结束并摘除了连接，此时 get_mut 为 None，句柄自然分离即可。
+    {
+        let ts = app.state::<TelnetState>();
+        if let Some(c) = ts.conns.lock().await.get_mut(&sid) {
+            c.task = Some(task);
+        };
+    }
 
     Ok(sid)
 }
@@ -202,6 +222,10 @@ pub async fn telnet_close(state: State<'_, TelnetState>, session_id: String) -> 
         conns.remove(&session_id)
     };
     if let Some(c) = conn {
+        // 对端可能永远不发 FIN，必须主动终止读任务，否则任务和 TCP 连接一直挂着
+        if let Some(task) = c.task {
+            task.abort();
+        }
         let mut w = c.w.lock().await;
         let _ = w.shutdown().await;
     }
@@ -215,6 +239,9 @@ pub async fn close_all(state: &TelnetState) {
         conns.drain().map(|(_, c)| c).collect()
     };
     for c in drained {
+        if let Some(task) = c.task {
+            task.abort();
+        }
         let mut w = c.w.lock().await;
         let _ = w.shutdown().await;
     }
