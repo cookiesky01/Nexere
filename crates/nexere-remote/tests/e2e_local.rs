@@ -1,11 +1,12 @@
 //! 本机端到端回归测试：真实屏幕采集 -> 加密连接 -> 控制端收到 PNG 帧。
 //! 需要交互式 Windows 桌面，默认标记为 ignore，手工验收时加 `--ignored` 运行。
 
+#[cfg(windows)]
 use nexere_remote::{
-    connect, connect_host, connect_with_options, encode_code, screen_size, start_relay,
-    start_share, ConnectOptions, Error, RelayConfig, RemoteEvent, ShareConfig, ShareEvent,
-    ShareInfo,
+    connect, connect_with_options, encode_code, screen_size, start_relay, ConnectOptions,
+    RelayConfig, RemoteEvent,
 };
+use nexere_remote::{connect_host, start_share, Error, ShareConfig, ShareEvent, ShareInfo};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -228,6 +229,7 @@ fn remote_input_moves_the_real_cursor() {
     handle.shutdown();
 }
 
+#[cfg(windows)]
 fn wait_file_done<T, F>(
     rx: &mpsc::Receiver<T>,
     deadline: Duration,
